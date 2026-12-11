@@ -239,8 +239,14 @@ class ExprCacheHelper {
         RunExprCacheBestEffort([&]() {
             auto key = MakeKey(segment, snapshot, expr_signature);
             ExprResCacheManager::Value v;
-            v.result = owned.result;
-            v.valid_result = owned.valid;
+            v.result =
+                owned.result->is_sparse()
+                    ? std::make_shared<TargetBitmap>(owned.result->clone_dense())
+                    : owned.result;
+            v.valid_result =
+                owned.valid->is_sparse()
+                    ? std::make_shared<TargetBitmap>(owned.valid->clone_dense())
+                    : owned.valid;
             v.active_count = active_count;
             v.eval_duration_us = eval_us;
             if (ticket.admitted) {
@@ -267,6 +273,7 @@ class ExprCacheHelper {
             out.result = out.posting->clone();
         }
         if (out.validity) {
+            bitset::ScopedSparseBitsetPolicySuppression suppress;
             out.valid = out.validity->bits
                             ? out.validity->bits->clone()
                             : TargetBitmap(
@@ -384,6 +391,18 @@ class ExprCacheHelper {
                 .count();
         CheckFlightCancellation(options);
         auto owned = OwnResult(std::move(out));
+        std::shared_ptr<TargetBitmap> cache_result = owned.result;
+        std::shared_ptr<TargetBitmap> cache_valid = owned.valid;
+        auto ensure_dense_cache_copy = [&]() {
+            if (cache_result && cache_result->is_sparse()) {
+                cache_result =
+                    std::make_shared<TargetBitmap>(cache_result->clone_dense());
+            }
+            if (cache_valid && cache_valid->is_sparse()) {
+                cache_valid =
+                    std::make_shared<TargetBitmap>(cache_valid->clone_dense());
+            }
+        };
         if (handle) {
             RunExprCacheBestEffort([&] {
                 if (can_share && current() && coordinator.HasWaiters(handle) &&
@@ -394,12 +413,13 @@ class ExprCacheHelper {
                     auto lease =
                         manager.TryAcquireMaterialization(active_count);
                     if (lease) {
+                        ensure_dense_cache_copy();
                         coordinator.Complete(
                             handle,
                             std::make_shared<Coordinator::Bitmaps>(
                                 std::move(*lease),
-                                *owned.result,
-                                *owned.valid));
+                                *cache_result,
+                                *cache_valid));
                     }
                 }
             });
@@ -408,9 +428,10 @@ class ExprCacheHelper {
             ticket = coordinator.TakeAdmission(handle);
         }
         if (enable_cache_write && current()) {
+            ensure_dense_cache_copy();
             ExprResCacheManager::Value value;
-            value.result = owned.result;
-            value.valid_result = owned.valid;
+            value.result = cache_result;
+            value.valid_result = cache_valid;
             value.active_count = active_count;
             value.eval_duration_us = eval_us;
             manager.PutAdmitted(key, value, ticket);

@@ -29,7 +29,12 @@
 
 #include "common/CGoCatch.h"
 #include "common/Common.h"
+#include "common/FilterMapConfig.h"
 #include "common/StorageTrace.h"
+#include "common/Tracer.h"
+#include "common/init_c.h"
+#include "monitor/Monitor.h"
+#include "storage/ThreadPool.h"
 #include "exec/expression/ExprCache.h"
 #include "exec/expression/ExprCacheFlight.h"
 #include "log/Log.h"
@@ -88,6 +93,16 @@ SetThreadPoolMaxThreadsSize(const int value) {
 void
 SetDefaultExprEvalBatchSize(int64_t val) {
     milvus::SetDefaultExecEvalExprBatchSize(val);
+}
+
+bool
+SetDefaultFilterMapConfig(bool enabled, int64_t min_rows, double max_ratio) {
+    try {
+        return milvus::SetDefaultFilterMapConfig(
+            milvus::FilterMapConfig{enabled, min_rows, max_ratio});
+    } catch (...) {
+        return false;
+    }
 }
 
 void

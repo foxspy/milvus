@@ -142,14 +142,20 @@ class ColumnVector final : public SimpleVector {
     //            std::make_shared<FieldData<bool>>(DataType::BOOL, std::move(data));
     //    }
 
+    struct AllValidTag {};
+
     // the size is the number of bits
     // TODO: separate the usage of bitmap from scalar field data
     ColumnVector(TargetBitmap&& bitmap, TargetBitmap&& valid_bitmap)
         : SimpleVector(DataType::INT8, bitmap.size()),
           is_bitmap_(true),
+          bitmap_values_(std::make_shared<TargetBitmap>(std::move(bitmap))),
           valid_values_(std::move(valid_bitmap)) {
-        values_ = std::make_shared<FieldBitsetImpl<uint8_t>>(DataType::INT8,
-                                                             std::move(bitmap));
+    }
+
+    ColumnVector(TargetBitmap&& bitmap, AllValidTag)
+        : ColumnVector(std::move(bitmap),
+                       BitmapValidity{ValidityKind::AllValid}) {
     }
 
     ColumnVector(TargetBitmap&& bitmap, BitmapValidity validity)
@@ -262,6 +268,9 @@ class ColumnVector final : public SimpleVector {
 
     void
     clearNullAt(size_t index) {
+        if (validity_ && validity_->kind == ValidityKind::AllValid) {
+            return;
+        }
         MaterializeValidity();
         // Update null_count_ when clearing a null value
         if (!valid_values_[index]) {
@@ -285,15 +294,19 @@ class ColumnVector final : public SimpleVector {
 
     const uint64_t*
     BitmapWords() const {
-        return posting_ ? posting_->data()
-                        : static_cast<const uint64_t*>(values_->Data());
+        AssertInfo(is_bitmap_, "BitmapWords requires a bitmap ColumnVector");
+        return posting_ ? posting_->data() : bitmap_values_->data();
     }
 
     // Read-only pointers (including BitmapWords) are valid until the next
     // mutation or detach. Writers must have exclusive access to this column.
     const void*
     GetRawData() const {
-        return posting_ ? posting_->data() : values_->Data();
+        if (is_bitmap_) {
+            return posting_ ? static_cast<const void*>(posting_->data())
+                            : static_cast<const void*>(bitmap_values_->data());
+        }
+        return values_->Data();
     }
 
     void*
@@ -303,10 +316,13 @@ class ColumnVector final : public SimpleVector {
 
     void*
     MutableRawData() {
-        if (posting_) {
-            values_ = std::make_shared<FieldBitsetImpl<uint8_t>>(
-                DataType::INT8, posting_->clone());
-            posting_.reset();
+        if (is_bitmap_) {
+            if (posting_) {
+                bitmap_values_ =
+                    std::make_shared<TargetBitmap>(posting_->clone());
+                posting_.reset();
+            }
+            return bitmap_values_->data();
         }
         return values_->Data();
     }
@@ -367,6 +383,73 @@ class ColumnVector final : public SimpleVector {
     DataType
     element_type() const {
         return element_type_;
+    }
+
+    const TargetBitmap&
+    GetBitmap() const {
+        AssertInfo(is_bitmap_ && (posting_ != nullptr || bitmap_values_ != nullptr),
+                   "GetBitmap can only be called on bitmap ColumnVector");
+        return posting_ ? *posting_ : *bitmap_values_;
+    }
+
+    TargetBitmap&
+    GetMutableBitmap() {
+        AssertInfo(is_bitmap_ && (posting_ != nullptr || bitmap_values_ != nullptr),
+                   "GetMutableBitmap can only be called on bitmap ColumnVector");
+        if (posting_) {
+            bitmap_values_ = std::make_shared<TargetBitmap>(posting_->clone());
+            posting_.reset();
+        }
+        return *bitmap_values_;
+    }
+
+    std::shared_ptr<const TargetBitmap>
+    GetBitmapPtr() const {
+        AssertInfo(is_bitmap_ && (posting_ != nullptr || bitmap_values_ != nullptr),
+                   "GetBitmapPtr can only be called on bitmap ColumnVector");
+        return posting_ ? posting_
+                        : std::const_pointer_cast<const TargetBitmap>(bitmap_values_);
+    }
+
+    // Fold UNKNOWN/NULL rows into FALSE and flip in-place to filtered polarity
+    // (1 = excluded, 0 = definitely TRUE). Preserves Sparse representation when
+    // the underlying bitmap is Sparse.
+    bool
+    ConvertToFilteredBitset() {
+        AssertInfo(is_bitmap_,
+                   "ConvertToFilteredBitset can only be called on bitmap ColumnVector");
+        const auto kind = GetValidityKind();
+        if (kind == ValidityKind::AllValid) {
+            GetMutableBitmap().flip();
+            return true;
+        }
+        if (kind == ValidityKind::AllNull) {
+            bitset::ScopedSparseBitsetPolicySuppression suppress;
+            bitmap_values_ = std::make_shared<TargetBitmap>(length_, true);
+            posting_.reset();
+            SetValidity({ValidityKind::AllValid});
+            return false;
+        }
+        auto& bm = GetMutableBitmap();
+        if (bm.is_sparse()) {
+            const TargetBitmap& valid_mask =
+                (validity_ && validity_->bits) ? *validity_->bits : valid_values_;
+            if (valid_mask.all()) {
+                bm.flip();
+                SetValidity({ValidityKind::AllValid});
+                return true;
+            }
+            bm.inplace_and(valid_mask, length_);
+            bm.flip();
+            SetValidity({ValidityKind::AllValid});
+            return false;
+        }
+        TargetBitmapView data(bm.data(), length_);
+        for (size_t i = 0; i < data.size_in_elements(); ++i) {
+            data.data()[i] = ~(data.data()[i] & ValidityWord(i));
+        }
+        SetValidity({ValidityKind::AllValid});
+        return false;
     }
 
     void
@@ -488,6 +571,19 @@ class ColumnVector final : public SimpleVector {
         if (len == 0) {
             return true;
         }
+        const auto& bm = GetBitmap();
+        const auto kind = GetValidityKind();
+        if (kind == ValidityKind::AllValid) {
+            return bm.all();
+        }
+        if (kind == ValidityKind::AllNull) {
+            return false;
+        }
+        if (bm.is_sparse()) {
+            const TargetBitmap& valid_mask =
+                (validity_ && validity_->bits) ? *validity_->bits : valid_values_;
+            return valid_mask.all() && bm.all();
+        }
 
         const uint64_t* data = BitmapWords();
 
@@ -527,6 +623,19 @@ class ColumnVector final : public SimpleVector {
         if (len == 0) {
             return true;
         }
+        const auto& bm = GetBitmap();
+        const auto kind = GetValidityKind();
+        if (kind == ValidityKind::AllValid) {
+            return bm.none();
+        }
+        if (kind == ValidityKind::AllNull) {
+            return false;
+        }
+        if (bm.is_sparse()) {
+            const TargetBitmap& valid_mask =
+                (validity_ && validity_->bits) ? *validity_->bits : valid_values_;
+            return valid_mask.all() && bm.none();
+        }
 
         const uint64_t* data = BitmapWords();
 
@@ -560,6 +669,7 @@ class ColumnVector final : public SimpleVector {
     void
     MaterializeValidity() {
         if (validity_) {
+            bitset::ScopedSparseBitsetPolicySuppression suppress;
             valid_values_ =
                 validity_->bits
                     ? validity_->bits->clone()
@@ -573,6 +683,7 @@ class ColumnVector final : public SimpleVector {
     bool is_bitmap_;  // TODO: remove the field after implementing BitmapVector
     DataType element_type_{DataType::NONE};
     FieldDataPtr values_;
+    std::shared_ptr<TargetBitmap> bitmap_values_;
     std::shared_ptr<const TargetBitmap> posting_;
     TargetBitmap valid_values_;  // false means the value is null
 };

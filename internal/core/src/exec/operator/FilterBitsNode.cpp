@@ -18,19 +18,26 @@
 
 #include <algorithm>
 #include <chrono>
+#include <optional>
 #include <ratio>
 #include <utility>
 #include <vector>
 
+#include "bitset/sparse_policy.h"
 #include "common/EasyAssert.h"
 #include "common/Tracer.h"
 #include "common/Types.h"
 #include "exec/QueryContext.h"
+#include "exec/expression/AlwaysTrueExpr.h"
+#include "exec/expression/CompareExpr.h"
 #include "exec/expression/EvalCtx.h"
+#include "exec/expression/Expr.h"
 #include "exec/expression/OffsetPredicate.h"
 #include "exec/expression/ExprCache.h"
+#include "exec/expression/RawExprCacheAdapter.h"
 #include "expr/ITypeExpr.h"
 #include "fmt/core.h"
+#include "log/Log.h"
 #include "monitor/Monitor.h"
 #include "plan/PlanNode.h"
 #include "prometheus/histogram.h"
@@ -57,6 +64,26 @@ BuildExprCacheKey(const plan::FilterBitsNode& filter,
     return key;
 }
 
+bool
+IsSinglePredicateRoot(const ExprPtr& expr) {
+    if (expr == nullptr) {
+        return false;
+    }
+    const Expr* current = expr.get();
+    if (const auto* adapter =
+            dynamic_cast<const RawExprCacheAdapter*>(current)) {
+        current = adapter->wrapped_expr().get();
+        if (current == nullptr) {
+            return false;
+        }
+    }
+    if (dynamic_cast<const PhyAlwaysTrueExpr*>(current) != nullptr) {
+        return false;
+    }
+    return dynamic_cast<const SegmentExpr*>(current) != nullptr ||
+           dynamic_cast<const PhyCompareFilterExpr*>(current) != nullptr;
+}
+
 }  // namespace
 
 bool
@@ -81,15 +108,7 @@ ConvertPredicateToFilteredBitset(TargetBitmapView data,
 // exclusion mask without scanning for all-valid or materializing validity.
 void
 ConvertPredicateToFilteredBitset(ColumnVector& column) {
-    TargetBitmapView data(column.MutableRawData(), column.size());
-    if (column.GetValidityKind() == ValidityKind::AllValid) {
-        data.flip();
-        return;
-    }
-    for (size_t i = 0; i < data.size_in_elements(); ++i) {
-        data.data()[i] = ~(data.data()[i] & column.ValidityWord(i));
-    }
-    column.SetValidity({ValidityKind::AllValid});
+    (void)column.ConvertToFilteredBitset();
 }
 
 PhyFilterBitsNode::PhyFilterBitsNode(
@@ -306,7 +325,7 @@ PhyFilterBitsNode::GetOutput() {
             span.SetAttribute("segment_id", segment->get_segment_id());
         }
     }
-    const auto record_result = [&](TargetBitmapView filtered,
+    const auto record_result = [&](const TargetBitmap& filtered,
                                    double scalar_work_us,
                                    double prefetch_wait_us) {
         if (recording) {
@@ -363,17 +382,14 @@ PhyFilterBitsNode::GetOutput() {
                 span.SetAttribute("cache_hit", true);
                 const auto cached = std::static_pointer_cast<ColumnVector>(
                     cached_output->child(0));
-                record_result(
-                    TargetBitmapView(cached->GetRawData(), cached->size()),
-                    0.0,
-                    0.0);
+                record_result(cached->GetBitmap(), 0.0, 0.0);
             }
             return cached_output;
         }
     }
 
     const auto scalar_start = std::chrono::steady_clock::now();
-    const auto record_evaluation = [&](TargetBitmapView filtered) {
+    const auto record_evaluation = [&](const TargetBitmap& filtered) {
         const auto elapsed_us =
             std::chrono::duration<double, std::micro>(
                 std::chrono::steady_clock::now() - scalar_start)
@@ -387,6 +403,34 @@ PhyFilterBitsNode::GetOutput() {
 
     EvalCtx eval_ctx(operator_context_->get_exec_context());
 
+    const int64_t segment_id =
+        cache_segment != nullptr ? cache_segment->get_segment_id() : -1;
+    const bool single_predicate = exprs_->exprs().size() == 1 &&
+                                  IsSinglePredicateRoot(exprs_->exprs()[0]);
+    std::optional<size_t> sparse_cap;
+    if (single_predicate &&
+        bitset::CanUseSparseBitsetUniverse(need_process_rows_, 0)) {
+        sparse_cap =
+            query_context_->query_config()->filter_map_config().ExceptionCap(
+                need_process_rows_);
+    }
+    if (sparse_cap.has_value()) {
+        LOG_DEBUG(
+            "[SparseFilter] FilterBitsNode admit sparse policy: segment_id={} "
+            "rows={} cap={} all_at_once={}",
+            segment_id,
+            need_process_rows_,
+            *sparse_cap,
+            exprs_->CanExecuteAllAtOnce());
+    } else if (query_context_->query_config()->filter_map_config().enabled) {
+        LOG_DEBUG(
+            "[SparseFilter] FilterBitsNode skip sparse policy: segment_id={} "
+            "rows={} single_predicate={}",
+            segment_id,
+            need_process_rows_,
+            single_predicate);
+    }
+
     TargetBitmap bitset;
     TargetBitmap valid_bitset;
 
@@ -396,7 +440,14 @@ PhyFilterBitsNode::GetOutput() {
         tracer::AddEvent("expr_execute_all_at_once");
         exprs_->SetExecuteAllAtOnce();
 
-        exprs_->Eval(0, 1, true, eval_ctx, results_);
+        {
+            std::optional<bitset::ScopedSparseBitsetPolicy> sparse_scope;
+            if (sparse_cap.has_value()) {
+                sparse_scope.emplace(
+                    need_process_rows_, *sparse_cap, segment_id);
+            }
+            exprs_->Eval(0, 1, true, eval_ctx, results_);
+        }
         AssertInfo(results_.size() == 1 && results_[0] != nullptr,
                    "PhyFilterBitsNode result size should be size one and not "
                    "be nullptr");
@@ -405,7 +456,6 @@ PhyFilterBitsNode::GetOutput() {
                    "PhyFilterBitsNode result should be bitmap ColumnVector");
 
         auto col_vec_size = col_vec->size();
-        TargetBitmapView view(col_vec->GetRawData(), col_vec_size);
         ConvertPredicateToFilteredBitset(*col_vec);
         num_processed_rows_ = col_vec_size;
 
@@ -414,6 +464,18 @@ PhyFilterBitsNode::GetOutput() {
                    col_vec_size,
                    need_process_rows_);
 
+        if (sparse_cap.has_value()) {
+            const auto& out_bm = col_vec->GetBitmap();
+            LOG_DEBUG(
+                "[SparseFilter] FilterBitsNode all-at-once finished: "
+                "segment_id={} rows={} is_enumerable={} candidates={} cap={}",
+                segment_id,
+                col_vec_size,
+                out_bm.is_enumerable_filtered(),
+                col_vec_size - out_bm.count(),
+                *sparse_cap);
+        }
+
         if (can_use_cache) {
             RunExprCacheBestEffort([&]() {
                 auto key = ExprCacheHelper::MakeKey(
@@ -421,7 +483,9 @@ PhyFilterBitsNode::GetOutput() {
                     query_context_->get_read_snapshot().get(),
                     *expr_cache_key_);
                 ExprResCacheManager::Value v;
-                v.result = std::make_shared<TargetBitmap>(view);
+                const auto& out_bm = col_vec->GetBitmap();
+                v.result = std::make_shared<TargetBitmap>(
+                    out_bm.is_sparse() ? out_bm.clone_dense() : out_bm.clone());
                 v.valid_result =
                     std::make_shared<TargetBitmap>(col_vec_size, true);
                 v.active_count = need_process_rows_;
@@ -429,11 +493,77 @@ PhyFilterBitsNode::GetOutput() {
             });
         }
 
+        const auto& final_bm = col_vec->GetBitmap();
+        record_evaluation(final_bm);
+
         std::vector<VectorPtr> col_res;
         col_res.push_back(std::move(results_[0]));
 
-        record_evaluation(view);
+        return std::make_shared<RowVector>(std::move(col_res));
+    }
 
+    if (sparse_cap.has_value()) {
+        auto adaptive_filtered = TargetBitmap::Adaptive(
+            need_process_rows_, /*default_bit=*/true, *sparse_cap, segment_id);
+        while (num_processed_rows_ < need_process_rows_) {
+            exprs_->Eval(0, 1, true, eval_ctx, results_);
+
+            AssertInfo(
+                results_.size() == 1 && results_[0] != nullptr,
+                "PhyFilterBitsNode result size should be size one and not "
+                "be nullptr");
+            auto col_vec = std::dynamic_pointer_cast<ColumnVector>(results_[0]);
+            if (!col_vec || !col_vec->IsBitmap()) {
+                ThrowInfo(UnexpectedError,
+                          "PhyFilterBitsNode result should be bitmap "
+                          "ColumnVector");
+            }
+            auto col_vec_size = col_vec->size();
+            TargetBitmapView view(col_vec->GetRawData(), col_vec_size);
+            TargetBitmapView valid_view(col_vec->GetValidRawData(),
+                                        col_vec_size);
+            adaptive_filtered.AssignFilteredBatch(
+                view, &valid_view, num_processed_rows_);
+            num_processed_rows_ += col_vec_size;
+        }
+
+        AssertInfo(adaptive_filtered.size() == need_process_rows_,
+                   "bitset size: {}, need_process_rows_: {}",
+                   adaptive_filtered.size(),
+                   need_process_rows_);
+
+        LOG_DEBUG(
+            "[SparseFilter] FilterBitsNode batched finished: segment_id={} "
+            "rows={} is_enumerable={} candidates={} cap={}",
+            segment_id,
+            need_process_rows_,
+            adaptive_filtered.is_enumerable_filtered(),
+            need_process_rows_ - adaptive_filtered.count(),
+            *sparse_cap);
+
+        if (can_use_cache) {
+            RunExprCacheBestEffort([&]() {
+                auto key = ExprCacheHelper::MakeKey(
+                    cache_segment,
+                    query_context_->get_read_snapshot().get(),
+                    *expr_cache_key_);
+                ExprResCacheManager::Value v;
+                v.result = std::make_shared<TargetBitmap>(
+                    adaptive_filtered.is_sparse()
+                        ? adaptive_filtered.clone_dense()
+                        : adaptive_filtered.clone());
+                v.valid_result =
+                    std::make_shared<TargetBitmap>(need_process_rows_, true);
+                v.active_count = need_process_rows_;
+                ExprResCacheManager::Instance().Put(key, v);
+            });
+        }
+
+        record_evaluation(adaptive_filtered);
+
+        std::vector<VectorPtr> col_res;
+        col_res.push_back(std::make_shared<ColumnVector>(
+            std::move(adaptive_filtered), ColumnVector::AllValidTag{}));
         return std::make_shared<RowVector>(std::move(col_res));
     }
 

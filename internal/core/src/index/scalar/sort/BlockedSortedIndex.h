@@ -660,7 +660,7 @@ class BlockedSortedReader final
                     can_scan = false;
                 }
                 if (result.empty()) {
-                    result.resize(Count(), false);
+                    result = TargetBitmap(Count(), false);
                 }
                 values.MarkRange(result, lo, hi, true);
                 return true;
@@ -1061,7 +1061,7 @@ class BlockedSortedReader final
                     }
                 }
                 if (sparse.empty()) {
-                    sparse.resize(Count(), false);
+                    sparse = TargetBitmap(Count(), false);
                 }
                 values.MarkRange(sparse, first, end, true);
             };
@@ -1084,7 +1084,7 @@ class BlockedSortedReader final
             const auto deferred = MatchingBlocks(scans);
             if (!ForwardFits(deferred, use)) {
                 if (sparse.empty()) {
-                    sparse.resize(Count(), false);
+                    sparse = TargetBitmap(Count(), false);
                 }
                 MarkIntervals(sparse, scans, deferred, true);
                 scans.clear();
