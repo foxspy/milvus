@@ -5212,7 +5212,7 @@ This defaults to true, indicating that Milvus creates temporary index for growin
 		Key:          "queryNode.segcore.interimIndex.denseVectorIndexType",
 		Version:      "2.5.4",
 		DefaultValue: "IVF_FLAT_CC",
-		Doc:          `Dense vector intermin index type`,
+		Doc:          `Dense vector interim index type, options: 'IVF_FLAT_CC', 'SCANN_DVR', 'IVF_RABITQ_DVR'`,
 		Export:       true,
 	}
 	p.DenseVectorInterminIndexType.Init(base.mgr)
@@ -5241,7 +5241,7 @@ This defaults to true, indicating that Milvus creates temporary index for growin
 		Key:          "queryNode.segcore.interimIndex.refineQuantType",
 		Version:      "2.5.6",
 		DefaultValue: "NONE",
-		Doc:          `Data representation of SCANN_DVR index, options: 'NONE', 'FLOAT16', 'BFLOAT16' and 'UINT8'`,
+		Doc:          `Data representation of SCANN_DVR / IVF_RABITQ_DVR index, options: 'NONE', 'FLOAT16', 'BFLOAT16' and 'UINT8'`,
 		Export:       true,
 	}
 	p.InterimIndexRefineQuantType.Init(base.mgr)

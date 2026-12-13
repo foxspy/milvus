@@ -80,12 +80,16 @@ InterimSealedIndexTranslator::estimated_loading_usage(
     int64_t row_count = vec_data_->NumRows();
     // TODO: hack, move these estimate logic to knowhere
     // ignore the size of centroids
-    if (index_type_ == knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR) {
+    if (index_type_ == knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR ||
+        index_type_ == knowhere::IndexEnum::INDEX_IVF_RABITQ_DVR) {
         int64_t vec_size =
-            int64_t(index::GetValueFromConfig<int>(
-                        build_config_, knowhere::indexparam::SUB_DIM)
-                        .value() /
-                    8 * dim_);
+            index_type_ == knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR
+                ? int64_t(index::GetValueFromConfig<int>(
+                              build_config_, knowhere::indexparam::SUB_DIM)
+                              .value() /
+                          8 * dim_)
+                // RBQ1 stores 1 bit/dim plus ~16 bytes of per-vector metadata.
+                : (dim_ + 7) / 8 + 16;
         if (build_config_[knowhere::indexparam::REFINE_TYPE] ==
             knowhere::RefineType::UINT8_QUANT) {
             vec_size += dim_ * 1;

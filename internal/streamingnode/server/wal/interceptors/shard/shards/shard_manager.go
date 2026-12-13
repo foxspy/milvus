@@ -333,6 +333,8 @@ func estimateDenseInterimIndexExtra(dataType schemapb.DataType, dim uint64, rows
 		return ceilMulFloat(rawBytes, expansionRate)
 	case strings.EqualFold(indexType, "SCANN_DVR"):
 		return utils.SaturatingMulUint64(rows, scannDVRBytesPerRow(dim))
+	case strings.EqualFold(indexType, "IVF_RABITQ_DVR"):
+		return utils.SaturatingMulUint64(rows, ivfRaBitQDVRBytesPerRow(dim))
 	default:
 		return 0
 	}
@@ -349,17 +351,29 @@ func denseVectorRawBytes(dataType schemapb.DataType, dim uint64) uint64 {
 	}
 }
 
+func dvrRefineQuantBytesPerRow(dim uint64) uint64 {
+	params := paramtable.Get()
+	switch strings.ToUpper(params.QueryNodeCfg.InterimIndexRefineQuantType.GetValue()) {
+	case "UINT8":
+		return dim
+	case "FLOAT16", "BFLOAT16":
+		return utils.SaturatingMulUint64(dim, 2)
+	default:
+		return 0
+	}
+}
+
 func scannDVRBytesPerRow(dim uint64) uint64 {
 	params := paramtable.Get()
 	subDim := uint64(params.QueryNodeCfg.InterimIndexSubDim.GetAsInt64())
 	bytes := utils.SaturatingMulUint64(subDim/8, dim)
-	switch strings.ToUpper(params.QueryNodeCfg.InterimIndexRefineQuantType.GetValue()) {
-	case "UINT8":
-		bytes = utils.SaturatingAddUint64(bytes, dim)
-	case "FLOAT16", "BFLOAT16":
-		bytes = utils.SaturatingAddUint64(bytes, utils.SaturatingMulUint64(dim, 2))
-	}
-	return bytes
+	return utils.SaturatingAddUint64(bytes, dvrRefineQuantBytesPerRow(dim))
+}
+
+func ivfRaBitQDVRBytesPerRow(dim uint64) uint64 {
+	// RBQ1 stores 1 bit/dim plus ~16 bytes of per-vector metadata.
+	bytes := utils.SaturatingAddUint64((dim+7)/8, 16)
+	return utils.SaturatingAddUint64(bytes, dvrRefineQuantBytesPerRow(dim))
 }
 
 func ceilMulFloat(value uint64, factor float64) uint64 {

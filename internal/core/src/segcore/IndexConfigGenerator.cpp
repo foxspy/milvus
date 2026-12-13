@@ -34,7 +34,7 @@ VecIndexConfig::VecIndexConfig(const int64_t max_index_row_cout,
       is_sparse_(is_sparse) {
     origin_index_type_ = index_meta_.GetIndexType();
     metric_type_ = index_meta_.GeMetricType();
-    // For Dense vector, use IVFFLAT_CC/SCANN_with_data_view_refiner(DVR) as the growing and temp index type.
+    // For Dense vector, use IVFFLAT_CC/SCANN_DVR/IVF_RABITQ_DVR as the growing and temp index type.
     //
     // For Sparse vector, use SPARSE_WAND_CC for INDEX_SPARSE_WAND index, or use
     // SPARSE_INVERTED_INDEX_CC for INDEX_SPARSE_INVERTED_INDEX/other sparse
@@ -52,7 +52,9 @@ VecIndexConfig::VecIndexConfig(const int64_t max_index_row_cout,
         std::to_string(config_.get_nlist());
     build_params_[knowhere::indexparam::SSIZE] = std::to_string(
         std::max((int)(config_.get_chunk_rows() / config_.get_nlist()), 48));
-    build_params_[knowhere::indexparam::SUB_DIM] = config_.get_sub_dim();
+    if (index_type_ != knowhere::IndexEnum::INDEX_IVF_RABITQ_DVR) {
+        build_params_[knowhere::indexparam::SUB_DIM] = config_.get_sub_dim();
+    }
     build_params_[knowhere::indexparam::REFINE_TYPE] =
         config_.get_refine_quant_type();
 
@@ -95,8 +97,10 @@ VecIndexConfig::VecIndexConfig(const int64_t max_index_row_cout,
         }
     }
 
-    search_params_[knowhere::indexparam::NPROBE] =
-        std::to_string(config_.get_nprobe());
+    if (index_type_ != knowhere::IndexEnum::INDEX_IVF_RABITQ_DVR) {
+        search_params_[knowhere::indexparam::NPROBE] =
+            std::to_string(config_.get_nprobe());
+    }
     search_params_[knowhere::indexparam::REFINE_RATIO] =
         config_.get_refine_ratio();
 
@@ -161,6 +165,13 @@ VecIndexConfig::GetSearchConf(const SearchInfo& searchInfo) const {
     for (auto& key : maintain_params) {
         if (searchInfo.search_params_.contains(key)) {
             searchParam.search_params_[key] = searchInfo.search_params_[key];
+        }
+    }
+    if (index_type_ == knowhere::IndexEnum::INDEX_IVF_RABITQ_DVR) {
+        for (const auto& key : {"level", "ivf_search_ratio"}) {
+            if (searchInfo.search_params_.contains(key)) {
+                searchParam.search_params_[key] = searchInfo.search_params_[key];
+            }
         }
     }
 

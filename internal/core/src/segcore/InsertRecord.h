@@ -1624,8 +1624,8 @@ class InsertRecordGrowing {
                 mmap_config.GetVectorFieldEnableMmap();
             bool enable_dense_vec_mmap =
                 enable_intermin_index && enable_mmap_field_mmap &&
-                (dense_vec_intermin_index_type ==
-                 knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR);
+                milvus::segcore::SegcoreConfig::is_dvr_dense_index(
+                    dense_vec_intermin_index_type);
             dense_vec_mmap_descriptor =
                 enable_dense_vec_mmap || mmap_config.GetEnableGrowingMmap()
                     ? mmap_descriptor

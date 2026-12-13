@@ -668,9 +668,9 @@ queryNode:
       # When the deadline expires before the final gap fits the finalize budget, the unpublished index is discarded and the segment permanently falls back to raw search.
       # Hot-updatable; a change only affects growing segments created afterwards.
       asyncGrowingCatchupDeadlineMs: 30000
-      refineQuantType: NONE # Data representation of SCANN_DVR index, options: 'NONE', 'FLOAT16', 'BFLOAT16' and 'UINT8'
+      refineQuantType: NONE # Data representation of SCANN_DVR / IVF_RABITQ_DVR index, options: 'NONE', 'FLOAT16', 'BFLOAT16' and 'UINT8'
       refineWithQuant: true # whether to use refineQuantType to refine for faster but loss a little precision
-      denseVectorIndexType: IVF_FLAT_CC # Dense vector intermin index type
+      denseVectorIndexType: IVF_FLAT_CC # Dense vector interim index type, options: 'IVF_FLAT_CC', 'SCANN_DVR', 'IVF_RABITQ_DVR'
       memExpansionRate: 1.15 # extra memory needed by building interim index
       buildParallelRate: 0.5 # the ratio of building interim index parallel matched with cpu num
       growingBuildThreadRate: 0 # The ratio of the interim index build thread pool that one growing segment index build may use, resolved as round(rate * pool size) and clamped to [1, pool size]. 0 means single threaded

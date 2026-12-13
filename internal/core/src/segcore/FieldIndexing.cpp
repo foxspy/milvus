@@ -1540,8 +1540,7 @@ bool
 VectorFieldIndexing::has_raw_data() const {
     return !index_unavailable_.load(std::memory_order_acquire) &&
            index_ != nullptr &&
-           config_->GetIndexType() !=
-               knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR &&
+           !SegcoreConfig::is_dvr_dense_index(config_->GetIndexType()) &&
            index_->HasRawData();
 }
 

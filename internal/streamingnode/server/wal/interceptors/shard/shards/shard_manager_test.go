@@ -1100,6 +1100,14 @@ func TestCollectionInfoRuntimeFlushSize(t *testing.T) {
 	params.Save(params.QueryNodeCfg.InterimIndexRefineQuantType.Key, "FLOAT16")
 	assert.Equal(t, uint64(5220), vectorInfo.RuntimeFlushSize(metrics))
 	params.Save(params.QueryNodeCfg.InterimIndexRefineQuantType.Key, "NONE")
+
+	// IVF_RABITQ_DVR: BinarySize (100) + rows (10) * ((dim 128 + 7)/8 + 16 = 32) = 420
+	params.Save(params.QueryNodeCfg.DenseVectorInterminIndexType.Key, "IVF_RABITQ_DVR")
+	assert.Equal(t, uint64(420), vectorInfo.RuntimeFlushSize(metrics))
+	// With FLOAT16 refine: 420 + 10 * (128 * 2) = 2980
+	params.Save(params.QueryNodeCfg.InterimIndexRefineQuantType.Key, "FLOAT16")
+	assert.Equal(t, uint64(2980), vectorInfo.RuntimeFlushSize(metrics))
+	params.Save(params.QueryNodeCfg.InterimIndexRefineQuantType.Key, "NONE")
 	params.Save(params.QueryNodeCfg.DenseVectorInterminIndexType.Key, "IVF_FLAT_CC")
 
 	sparseInfo := &CollectionInfo{

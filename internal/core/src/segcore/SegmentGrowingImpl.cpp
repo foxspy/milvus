@@ -583,7 +583,7 @@ SegmentGrowingImpl::EstimateSegmentResourceUsage(const Schema& schema) const {
     // 3. Field data and interim index
     // For vector fields with interim index:
     //   - IVF_FLAT_CC: index stores raw data, so count index_size = raw_size * memExpansionRate (memory)
-    //   - SCANN_DVR: index doesn't store raw data, so count raw_size (memory or mmap)
+    //   - SCANN_DVR / IVF_RABITQ_DVR: index doesn't store raw data, so count raw_size (memory or mmap)
     // For other fields: count raw_size based on mmap setting
     bool interim_index_enabled =
         segcore_config_.get_enable_interim_segment_index();
@@ -652,7 +652,7 @@ SegmentGrowingImpl::EstimateSegmentResourceUsage(const Schema& schema) const {
                             segcore_config_
                                 .get_interim_index_mem_expansion_rate());
                     } else {
-                        // SCANN_DVR or no interim index
+                        // SCANN_DVR / IVF_RABITQ_DVR or no interim index
                         if (growing_mmap_enabled) {
                             disk_bytes += field_bytes;
                         } else {

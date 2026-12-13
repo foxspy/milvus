@@ -118,7 +118,8 @@ generate_build_conf(const milvus::IndexType& index_type,
             {knowhere::indexparam::DROP_RATIO_BUILD, "0.1"},
         };
     } else if (index_type == knowhere::IndexEnum::INDEX_FAISS_SCANN ||
-               index_type == knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR) {
+               index_type == knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR ||
+               index_type == knowhere::IndexEnum::INDEX_IVF_RABITQ_DVR) {
         return knowhere::Json{
             {knowhere::meta::METRIC_TYPE, metric_type},
             {knowhere::meta::DIM, std::to_string(DIM)},

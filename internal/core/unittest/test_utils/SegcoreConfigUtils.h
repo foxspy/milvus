@@ -164,9 +164,12 @@ ApplyInterimIndexConfigForTest(
     }
 
     if (options.dense_vector_interim_index_type.has_value() &&
-        options.dense_vector_interim_index_type.value() ==
+        SegcoreConfig::is_dvr_dense_index(
+            options.dense_vector_interim_index_type.value())) {
+        if (options.dense_vector_interim_index_type.value() ==
             knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR) {
-        config.set_sub_dim(options.sub_dim);
+            config.set_sub_dim(options.sub_dim);
+        }
         config.set_refine_ratio(options.refine_ratio);
         config.set_refine_quant_type(options.refine_quant_type);
         config.set_refine_with_quant_flag(options.refine_with_quant_flag);

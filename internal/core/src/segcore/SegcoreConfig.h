@@ -185,6 +185,12 @@ class SegcoreConfig {
         return dense_index_type_;
     }
 
+    static bool
+    is_dvr_dense_index(const std::string& index_type) {
+        return index_type == knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR ||
+               index_type == knowhere::IndexEnum::INDEX_IVF_RABITQ_DVR;
+    }
+
     void
     set_sparse_interim_index_algos(std::string ip_algo, std::string bm25_algo) {
         // Validate both before publishing either setting. These are startup
@@ -384,6 +390,7 @@ class SegcoreConfig {
         valid_dense_vector_index_type = {
             knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC,
             knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR,
+            knowhere::IndexEnum::INDEX_IVF_RABITQ_DVR,
     };
     inline static bool storage_v3_enabled_ = false;
     inline static const std::unordered_set<std::string>
