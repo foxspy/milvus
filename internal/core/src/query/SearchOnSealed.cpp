@@ -35,7 +35,9 @@
 #include "knowhere/comp/index_param.h"
 #include "knowhere/dataset.h"
 #include "mmap/ChunkStorage.h"
+#include "monitor/ClusterQueryMetrics.h"
 #include "query/CachedSearchIterator.h"
+#include "query/ClusterQueryBatch.h"
 #include "query/SearchBruteForce.h"
 #include "query/SearchOnSealed.h"
 #include "query/SubSearchResult.h"
@@ -108,6 +110,56 @@ SearchOnSealedIndex(const FieldMeta& field,
                reader.Metric(),
                search_info.metric_type_);
 
+    // Cluster hint fast-path on sealed non-FLAT vector indexes:
+    //   1. Gather only queries that target at least one cluster on this segment (dropping empty-hint
+    //      queries before Knowhere; if all are empty, Scatter empty results with zero index work).
+    //   2. Forward BatchSearchHints only when the loaded index actually built a cluster layout
+    //      (`HasClusterSearchLayout`), otherwise run ordinary ANN search on the gathered subset.
+    //   3. After search, `batch->Scatter` restores original [0, orig_nq) positions for reducers.
+    std::optional<ClusterQueryBatch> batch;
+    bool has_cluster_layout = false;
+    if (const auto& hints = search_info.cluster_search_hints;
+        hints && query_offsets == nullptr &&
+        IsDenseFloatVectorDataType(field.get_data_type()) &&
+        !search_info.has_group_by() &&
+        !search_info.iterative_filter_execution &&
+        !search_info.iterator_v2_info_.has_value() &&
+        !milvus::exec::UseVectorIterator(search_info) &&
+        !search_info.search_params_.contains("radius") &&
+        !search_info.metric_type_.empty() &&
+        IsClusterSupportedKnowhereIndexType(reader.KnowhereIndexType()) &&
+        hints->Valid(hints->expected_rows, field_id.get(), num_queries) &&
+        reader.MatchesClusterExpectedRows(hints->expected_rows)) {
+        batch.emplace(query_data,
+                      num_queries,
+                      GetDataTypeSize(field.get_data_type(), dim),
+                      hints);
+        has_cluster_layout =
+            batch->NQ() > 0 &&
+            reader.HasClusterSearchLayout(hints->expected_rows);
+        if (has_cluster_layout) {
+            const auto ordinary = std::count_if(
+                hints->queries.begin(),
+                hints->queries.end(),
+                [](const auto& query) { return !query.has_value(); });
+            milvus::monitor::ObserveClusterLeaf(
+                batch->NQ() - ordinary, num_queries - batch->NQ(), ordinary);
+        } else {
+            milvus::monitor::ObserveClusterLeaf(
+                0, num_queries - batch->NQ(), batch->NQ());
+        }
+        num_queries = batch->NQ();
+        if (num_queries == 0) {
+            search_result.total_nq_ = 0;
+            search_result.unity_topK_ = topK;
+            batch->Scatter(search_result, search_info.metric_type_);
+            return;
+        }
+        query_data = batch->Vectors();
+    } else if (hints) {
+        milvus::monitor::ObserveClusterLeaf(0, 0, num_queries);
+    }
+
     knowhere::DataSetPtr dataset;
     if (query_offsets == nullptr) {
         dataset = knowhere::GenDataSet(num_queries, dim, query_data);
@@ -123,6 +175,9 @@ SearchOnSealedIndex(const FieldMeta& field,
     }
 
     dataset->SetIsSparse(is_sparse);
+    if (batch && has_cluster_layout) {
+        dataset->SetSearchHints(batch->Hints()->queries);
+    }
 
     // Nullable row mapping lives inside the reader's knowhere IdMap (#50524),
     // so the plan's logical bitset and the result offsets both stay in
@@ -152,8 +207,16 @@ SearchOnSealedIndex(const FieldMeta& field,
                                                       search_bitset,
                                                       reader);
     if (!use_iterator) {
+        auto search_params =
+            milvus::exec::ProjectVectorSearchParams(search_info);
+        if (batch && batch->Hints()) {
+            ClampClusterMinimalScopeSearchParams(search_params.search_params_,
+                                                 reader.KnowhereIndexType(),
+                                                 topK,
+                                                 *batch->Hints());
+        }
         reader.Search(dataset,
-                      milvus::exec::ProjectVectorSearchParams(search_info),
+                      search_params,
                       search_bitset,
                       search_result);
     }
@@ -162,6 +225,9 @@ SearchOnSealedIndex(const FieldMeta& field,
         use_iterator ? nullptr : search_info.struct_element_offsets_.get());
     search_result.total_nq_ = num_queries;
     search_result.unity_topK_ = topK;
+    if (batch) {
+        batch->Scatter(search_result, search_info.metric_type_);
+    }
     register_vector_search_provider();
 }
 
@@ -178,6 +244,55 @@ SearchOnSealedColumn(const FieldMeta& field,
                      milvus::OpContext* op_context,
                      SearchResult& result,
                      PkAccessor pk_accessor) {
+    auto field_id = search_info.field_id_;
+    if (field.get_data_type() == DataType::VECTOR_ARRAY &&
+        field.is_element_nullable() &&
+        search_info.struct_element_offsets_ == nullptr) {
+        ThrowInfo(NotImplemented,
+                  "embedding list search on element-nullable VECTOR_ARRAY "
+                  "fields is not supported");
+    }
+
+    auto data_type = field.get_data_type();
+    auto element_type = field.get_element_type();
+    // TODO(SPARSE): see todo in PlanImpl.h::PlaceHolder.
+    auto dim =
+        data_type == DataType::VECTOR_SPARSE_U32_F32 ? 0 : field.get_dim();
+
+    // Cluster hint pruning on unindexed sealed L2 segments:
+    // Drop PRUNED_EMPTY queries before brute-force chunk scanning (a sealed L2 segment's
+    // ClusterGroupId is immutable at Shuffle time, so skipping queries whose Head Top-K
+    // never hits this segment's group is exact even before vector index build finishes).
+    std::optional<ClusterQueryBatch> batch;
+    if (const auto& hints = search_info.cluster_search_hints;
+        hints && query_offsets == nullptr &&
+        IsDenseFloatVectorDataType(data_type) &&
+        !search_info.has_group_by() &&
+        !search_info.iterative_filter_execution &&
+        !search_info.iterator_v2_info_.has_value() &&
+        !milvus::exec::UseVectorIterator(search_info) &&
+        !search_info.search_params_.contains("radius") &&
+        !search_info.metric_type_.empty() &&
+        row_count == hints->expected_rows &&
+        hints->Valid(hints->expected_rows, field_id.get(), num_queries)) {
+        batch.emplace(query_data,
+                      num_queries,
+                      GetDataTypeSize(data_type, dim),
+                      hints);
+        milvus::monitor::ObserveClusterLeaf(
+            0, num_queries - batch->NQ(), batch->NQ());
+        num_queries = batch->NQ();
+        if (num_queries == 0) {
+            result.total_nq_ = 0;
+            result.unity_topK_ = search_info.topk_;
+            batch->Scatter(result, search_info.metric_type_);
+            return;
+        }
+        query_data = batch->Vectors();
+    } else if (hints) {
+        milvus::monitor::ObserveClusterLeaf(0, 0, num_queries);
+    }
+
     auto register_vector_search_provider = [&] {
         if (!result.allow_filtered_vector_search_ ||
             !CanUseStrictGroupSearch(search_info, num_queries) ||
@@ -211,21 +326,6 @@ SearchOnSealedColumn(const FieldMeta& field,
                     filtered_result);
             });
     };
-
-    auto field_id = search_info.field_id_;
-    if (field.get_data_type() == DataType::VECTOR_ARRAY &&
-        field.is_element_nullable() &&
-        search_info.struct_element_offsets_ == nullptr) {
-        ThrowInfo(NotImplemented,
-                  "embedding list search on element-nullable VECTOR_ARRAY "
-                  "fields is not supported");
-    }
-
-    auto data_type = field.get_data_type();
-    auto element_type = field.get_element_type();
-    // TODO(SPARSE): see todo in PlanImpl.h::PlaceHolder.
-    auto dim =
-        data_type == DataType::VECTOR_SPARSE_U32_F32 ? 0 : field.get_dim();
 
     query::dataset::SearchDataset query_dataset{search_info.metric_type_,
                                                 num_queries,
@@ -265,6 +365,9 @@ SearchOnSealedColumn(const FieldMeta& field,
         if (offset_mapping.GetValidCount() == 0) {
             // All vectors are null, return empty result
             FillEmptySearchResult(result, num_queries, search_info.topk_);
+            if (batch) {
+                batch->Scatter(result, search_info.metric_type_);
+            }
             return;
         }
     }
@@ -410,6 +513,9 @@ SearchOnSealedColumn(const FieldMeta& field,
     }
     result.unity_topK_ = query_dataset.topk;
     result.total_nq_ = query_dataset.num_queries;
+    if (batch) {
+        batch->Scatter(result, search_info.metric_type_);
+    }
     register_vector_search_provider();
 }
 
