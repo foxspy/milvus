@@ -81,6 +81,18 @@ func GroupUsesPublishCommitTS(source model.SegmentChangeSource) bool {
 	}
 }
 
+func populateClusterDataViewEvent(ev *dataview.ChangeGroupDataViewEvent, g *model.SegmentChangeGroup) {
+	if !g.HasCluster() {
+		return
+	}
+	c := g.Cluster
+	ev.ClusterPlanID = g.SourceJobID
+	ev.ClusterSourceIDs = g.SupersededSegmentIDs
+	ev.ClusterScope = c.Scope()
+	ev.ExpectedClusterSnapshot = c.ExpectedSnapshot
+	ev.ClusterShuffleBaseVersion = c.BaseSnapshotVersion
+}
+
 func groupWritesMemberCommitTS(g *model.SegmentChangeGroup) bool {
 	return GroupUsesPublishCommitTS(g.Source) && !g.PreserveMemberTimestamps
 }
@@ -108,9 +120,33 @@ func groupWritesMemberCommitTS(g *model.SegmentChangeGroup) bool {
 // publishGroup leaves the group READY and returns an error so the inspector can
 // re-evaluate and retry, or FAIL an unconvergeable group (member externally
 // dropped), or ABORT on errSegmentChangeGroupCollectionDropped.
-func (m *Meta) PublishGroup(ctx context.Context, g *model.SegmentChangeGroup, alloc allocator.Allocator, extraOperators ...UpdateOperator) error {
+func (m *Meta) PublishGroup(ctx context.Context, g *model.SegmentChangeGroup, alloc allocator.Allocator, extraOperators ...UpdateOperator) (publishErr error) {
 	if g == nil {
 		return merr.WrapErrServiceInternalMsg("cannot publish a nil segment change group")
+	}
+	current := m.GetSegmentChangeGroup(ctx, g.CollectionID, g.GroupID)
+	if g.HasCluster() || (current != nil && current.HasCluster()) {
+		if !sameClusterGroup(current, g) {
+			return merr.WrapErrDataIntegrityMsg("cluster group %d no longer owns this attempt", g.GroupID)
+		}
+		if current.State == model.SegmentChangeStateCommitted {
+			return nil
+		}
+		if current.State != model.SegmentChangeStateReady {
+			return merr.WrapErrDataIntegrityMsg("cluster group %d is no longer ready", g.GroupID)
+		}
+		if m.DataViewManager == nil {
+			return merr.WrapErrServiceNotReadyMsg("cluster publication requires a DataView")
+		}
+		g = current
+		defer func() {
+			if publishErr != nil {
+				winner := m.GetSegmentChangeGroup(ctx, g.CollectionID, g.GroupID)
+				if winner != nil && winner.State == model.SegmentChangeStateCommitted && sameClusterGroup(winner, g) {
+					publishErr = nil
+				}
+			}
+		}()
 	}
 	if g.State != model.SegmentChangeStateReady {
 		return merr.WrapErrServiceInternalMsg(
@@ -125,7 +161,7 @@ func (m *Meta) PublishGroup(ctx context.Context, g *model.SegmentChangeGroup, al
 			return merr.WrapErrServiceUnavailableMsg("segment change group %d is waiting for subgroup %d", g.GroupID, g.PreviousGroupID)
 		}
 	}
-	if g.Source == model.SegmentChangeSourceMixCompaction || g.Source == model.SegmentChangeSourceSortCompaction || g.Source == model.SegmentChangeSourceClustering || g.Source == model.SegmentChangeSourceBumpSchema {
+	if g.Source == model.SegmentChangeSourceMixCompaction || g.Source == model.SegmentChangeSourceSortCompaction || g.Source == model.SegmentChangeSourceClustering || g.Source == model.SegmentChangeSourceClusterShuffle || g.Source == model.SegmentChangeSourceBumpSchema {
 		if m.IsCollectionCompactionBlocked(g.CollectionID) {
 			return merr.WrapErrServiceUnavailableMsg("segment change group %d is waiting for collection snapshot protection", g.GroupID)
 		}
@@ -222,7 +258,7 @@ func (m *Meta) PublishGroup(ctx context.Context, g *model.SegmentChangeGroup, al
 			m.groupMu.RUnlock()
 			return err
 		}
-		if groupWritesMemberCommitTS(g) {
+		if groupWritesMemberCommitTS(g) && l.TransformStartAfterTimetick == 0 {
 			// Project the cursor installed by UpdateCommitTimestamp in this same
 			// publication transaction. The private metadata has no commit cursor
 			// yet; exposing it would leave import/copy publication waiting forever.
@@ -241,12 +277,16 @@ func (m *Meta) PublishGroup(ctx context.Context, g *model.SegmentChangeGroup, al
 		abortView  func()
 	)
 	if m.DataViewManager != nil {
-		view, commitView, abortView, err = m.DataViewManager.PublishChange(ctx, dataview.ChangeGroupDataViewEvent{
+		ev := dataview.ChangeGroupDataViewEvent{
 			CollectionID:         g.CollectionID,
 			NewSegments:          loadable,
 			PreserveHandoffBase:  g.Source.PreservesLogicalData(),
 			SupersededSegmentIDs: retired,
-		})
+		}
+		if g.HasCluster() {
+			populateClusterDataViewEvent(&ev, g)
+		}
+		view, commitView, abortView, err = m.DataViewManager.PublishChange(ctx, ev)
 		if err != nil {
 			// Monotonicity conflict: the manifest version was pushed higher by a
 			// concurrent L0 and re-read lower. Back to the caller; the inspector
@@ -307,11 +347,17 @@ func (m *Meta) commitSegmentChangeGroupInternal(ctx context.Context, g *model.Se
 	}
 	for _, id := range g.SupersededSegmentIDs {
 		operators = append(operators, UpdateStatusOperator(id, commonpb.SegmentState_Dropped))
-		if g.Source == model.SegmentChangeSourceMixCompaction || g.Source == model.SegmentChangeSourceSortCompaction || g.Source == model.SegmentChangeSourceClustering || g.Source == model.SegmentChangeSourceBumpSchema {
+		if g.Source == model.SegmentChangeSourceMixCompaction || g.Source == model.SegmentChangeSourceSortCompaction || g.Source == model.SegmentChangeSourceClustering || g.Source == model.SegmentChangeSourceClusterShuffle || g.Source == model.SegmentChangeSourceBumpSchema {
 			operators = append(operators, UpdateCompactedOperator(id))
 		}
 	}
 	operators = append(operators, extraOperators...)
+	if g.HasCluster() {
+		operators = append(operators, func(pack *UpdateSegmentPack) bool {
+			pack.clusterState = g.Cluster.Clone()
+			return true
+		})
+	}
 
 	committed := g.Clone()
 	if committed.PartitionStats != nil {

@@ -256,6 +256,30 @@ func Analyze(rawDataSize int64) taskcommon.Resource {
 	}
 }
 
+// ClusterStatsInit prices Cluster Index V=1 initialization at the sampled fraction
+// (trainSampleRatio, default 10%) of the single target clustering-key column.
+func ClusterStatsInit(fieldSize int64, sampleRatio float64) taskcommon.Resource {
+	if sampleRatio <= 0 || sampleRatio > 1 || math.IsNaN(sampleRatio) {
+		sampleRatio = paramtable.Get().DataCoordCfg.ClusterIndexVectorTrainSampleRatio.GetAsFloat()
+	}
+	if sampleRatio <= 0 || sampleRatio > 1 || math.IsNaN(sampleRatio) {
+		sampleRatio = 0.10
+	}
+	return Analyze(scaled(fieldSize, sampleRatio))
+}
+
+// ClusterStatsRefresh prices the standalone 4-step ClusterStatsRefresh task:
+// 16-way bounded streaming delta fold + single-group target reads + HeadIndex build.
+func ClusterStatsRefresh(workingSetBytes int64) taskcommon.Resource {
+	if workingSetBytes <= 0 {
+		workingSetBytes = paramtable.Get().DataCoordCfg.SegmentMaxSize.GetAsInt64() * 1024 * 1024
+	}
+	return taskcommon.Resource{
+		CPU:    max(paramtable.Get().DataCoordCfg.TaskResourceAnalyzeCPU.GetAsInt64(), 1),
+		Memory: ClampMemory(workingSetBytes),
+	}
+}
+
 // Import: the worker (importv2/task_import.go) submits every file
 // of the task to its exec pool at once and each file allocates one read buffer,
 // so the task holds the buffers of all its files (ImportBufferedBytes); the

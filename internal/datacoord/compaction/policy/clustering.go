@@ -34,9 +34,9 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
-	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 type ClusteringCompactionPolicy struct {
@@ -54,7 +54,23 @@ func NewClusteringCompactionPolicy(mt *meta.Meta, compactionTaskMeta *ctask.Comp
 	return &ClusteringCompactionPolicy{Meta: mt, CompactionTaskMeta: compactionTaskMeta, partitionStatsMeta: partitionStatsMeta, allocator: allocator, handler: handler}
 }
 
+func (policy *ClusteringCompactionPolicy) isLegacyDisabled() bool {
+	return policy != nil && policy.Meta != nil && policy.Meta.DataViewManager != nil
+}
+
+func isUnsupportedLegacyClusteringDataType(dt schemapb.DataType) bool {
+	if dt == schemapb.DataType_Bool ||
+		dt == schemapb.DataType_Float16Vector ||
+		dt == schemapb.DataType_BFloat16Vector {
+		return true
+	}
+	return clusterutil.IsVectorClusterDataType(dt)
+}
+
 func (policy *ClusteringCompactionPolicy) Enable() bool {
+	if policy.isLegacyDisabled() {
+		return false
+	}
 	return Params.DataCoordCfg.EnableAutoCompaction.GetAsBool() &&
 		Params.DataCoordCfg.ClusteringCompactionEnable.GetAsBool() &&
 		Params.DataCoordCfg.ClusteringCompactionAutoEnable.GetAsBool()
@@ -65,6 +81,11 @@ func (policy *ClusteringCompactionPolicy) Name() string {
 }
 
 func (policy *ClusteringCompactionPolicy) Trigger(ctx context.Context) (map[CompactionTriggerType][]view.CompactionView, error) {
+	if policy.isLegacyDisabled() {
+		return map[CompactionTriggerType][]view.CompactionView{
+			TriggerTypeClustering: {},
+		}, nil
+	}
 	mlog.Info(ctx, "start trigger clusteringCompactionPolicy...")
 	collections := policy.Meta.CollectionsForPreparation(ctx)
 
@@ -123,6 +144,9 @@ func (policy *ClusteringCompactionPolicy) checkAllL2SegmentsContains(ctx context
 }
 
 func (policy *ClusteringCompactionPolicy) TriggerOneCollection(ctx context.Context, collectionID int64, manual bool) ([]view.CompactionView, int64, error) {
+	if policy.isLegacyDisabled() {
+		return nil, 0, nil
+	}
 	log := mlog.With(mlog.FieldCollectionID(collectionID))
 	log.Info(ctx, "start trigger collection clustering compaction")
 	collection, err := policy.handler.GetCollection(ctx, collectionID)
@@ -139,9 +163,8 @@ func (policy *ClusteringCompactionPolicy) TriggerOneCollection(ctx context.Conte
 		return nil, 0, nil
 	}
 	clusteringKeyField := clustering.GetClusteringKeyField(collection.Schema)
-	if clusteringKeyField == nil || !typeutil.IsLegacyClusteringKeyType(clusteringKeyField.GetDataType()) ||
-		(typeutil.IsVectorType(clusteringKeyField.GetDataType()) && clusteringKeyField.GetNullable()) {
-		log.Info(ctx, "the collection has no legacy supported clustering key, skip trigger clustering compaction")
+	if clusteringKeyField == nil || isUnsupportedLegacyClusteringDataType(clusteringKeyField.GetDataType()) {
+		log.Info(ctx, "the collection has no legacy scalar clustering key, skip trigger clustering compaction")
 		return nil, 0, nil
 	}
 
