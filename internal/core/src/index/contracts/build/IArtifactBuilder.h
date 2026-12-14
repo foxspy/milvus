@@ -35,6 +35,9 @@ struct BuilderInputSpec {
     // Disk-vector inputs stream to a raw file unless the builder opts into a
     // resident dense tensor. Variable-length inputs retain their file layout.
     bool use_memory = false;
+
+    // Whether the target index engine supports cluster-directory layout build.
+    bool use_cluster_data = false;
 };
 
 // Shape of the materialized input; no payload is read during admission.
@@ -44,6 +47,7 @@ struct BuildInputShape {
     int64_t dim;
     // Valid lists, including empty lists; zero for non-array input.
     int64_t embedding_list_count = 0;
+    bool has_cluster_data = false;
 };
 
 template <typename Input>

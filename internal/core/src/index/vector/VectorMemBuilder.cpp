@@ -15,6 +15,7 @@
 // limitations under the License.
 
 #include "index/vector/VectorMemBuilder.h"
+#include "index/vector/ClusterData.h"
 
 #include <algorithm>
 #include <limits>
@@ -419,7 +420,8 @@ VectorMemBuilder<T>::EnsureOpen(const char* operation) const {
 template <typename T>
 BuilderInputSpec
 VectorMemBuilder<T>::InputSpec() const {
-    return vector_builder::DeriveInputSpec(build_params_, engine_.native_index);
+    return vector_builder::DeriveInputSpec(
+        build_params_, engine_.native_index, engine_.IsEmbeddingList());
 }
 
 template <typename T>
@@ -443,6 +445,10 @@ VectorMemBuilder<T>::Build(const VectorBuildInput<T>& input) && {
         constexpr auto physical_type = PhysicalVectorDataType<T>();
         ValidateDimension<T>(input.dim, engine);
         ValidatePhysicalValues(input, physical_type);
+        ValidateClusterData<T>(input.cluster_data,
+                               input.physical_rows,
+                               input.physical_rows != input.logical_rows,
+                               input.embedding_offsets.has_value());
         const auto prepared = PrepareInput(input.logical_rows,
                                            input.physical_rows,
                                            input.parent_validity,
@@ -482,6 +488,11 @@ VectorMemBuilder<T>::Build(const VectorBuildInput<T>& input) && {
         auto scalar_info = CopyScalarInfo(input);
         auto dataset = knowhere::GenDataSet(
             input.physical_rows, engine.Dim(), input.physical_values.data());
+        if (input.cluster_data &&
+            CanBuildClusterLayout(engine.native_index.Node(),
+                                  prepared.embedding_list)) {
+            dataset->SetClusterData(*input.cluster_data);
+        }
         if constexpr (std::is_same_v<T, sparse_u32_f32>) {
             dataset->SetIsSparse(true);
         }
