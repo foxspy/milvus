@@ -1,8 +1,11 @@
 package qnview
 
 import (
+	"bytes"
 	"context"
+	"slices"
 
+	"github.com/milvus-io/milvus/internal/util/clusterquery"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
@@ -33,11 +36,53 @@ func (h *QNQueryViewHandler) AcquireSearchSegmentTasks(
 	}
 
 	view := qviews.FilterSelectedSegments(filterQueryNodeViewByPartitions(lease.View, req.GetPartitionIDs()), selection)
+	checkProbeShape := viewquery.ClusterHintsMayBePresent(ctx)
+	var (
+		beforeShape         clusterquery.ProbeShape
+		hadProbeShape       bool
+		beforePlan          []byte
+		beforeFieldID       int64
+		beforeNq            int64
+		beforeTopk          int64
+		beforeMetric        string
+		beforeIsIterator    bool
+		beforeIsAdvanced    bool
+		probeShapeInvalid   = true
+		probeShapeValidated bool
+	)
+	if checkProbeShape {
+		probeShapeValidated = true
+		beforeShape, hadProbeShape = clusterquery.RequestProbeShape(req)
+		if hadProbeShape {
+			beforePlan = slices.Clone(req.GetSerializedExprPlan())
+			beforeFieldID = req.GetFieldId()
+			beforeNq = req.GetNq()
+			beforeTopk = req.GetTopk()
+			beforeMetric = req.GetMetricType()
+			beforeIsIterator = req.GetIsIterator()
+			beforeIsAdvanced = req.GetIsAdvanced()
+		}
+	}
 	queryOptimizeTimer := queryOptimize.Begin()
 	queryOptimizeErr := h.localOptimizer.OptimizeSearch(ctx, req)
 	queryOptimizeTimer.End(queryOptimizeErr)
 	if err := queryOptimizeErr; err != nil {
 		return nil, err
+	}
+	if checkProbeShape && hadProbeShape {
+		unchanged := req.GetFieldId() == beforeFieldID &&
+			req.GetNq() == beforeNq &&
+			req.GetTopk() == beforeTopk &&
+			req.GetMetricType() == beforeMetric &&
+			req.GetIsIterator() == beforeIsIterator &&
+			req.GetIsAdvanced() == beforeIsAdvanced &&
+			bytes.Equal(beforePlan, req.GetSerializedExprPlan())
+		if unchanged {
+			probeShapeInvalid = false
+		} else {
+			afterShape, ok := clusterquery.RequestProbeShape(req)
+			probeShapeInvalid = !ok || afterShape != beforeShape
+		}
 	}
 	key := qviews.QueryViewKey{ShardID: shardID, QueryViewVersion: version}
 	queryVisibleTimer := queryVisible.Begin()
@@ -52,12 +97,16 @@ func (h *QNQueryViewHandler) AcquireSearchSegmentTasks(
 	if err != nil {
 		return nil, err
 	}
+	viewKey := key
 	tasks := make([]QNSearchSegmentTask, 0, len(handles))
 	for _, handle := range handles {
 		tasks = append(tasks, QNSearchSegmentTask{
-			Handle:  handle,
-			Request: req,
-			MVCC:    mvcc,
+			ViewKey:             &viewKey,
+			Handle:              handle,
+			Request:             req,
+			MVCC:                mvcc,
+			ProbeShapeInvalid:   probeShapeInvalid,
+			ProbeShapeValidated: probeShapeValidated,
 		})
 	}
 	return NewQNSearchSegmentTasks(tasks), nil

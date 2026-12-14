@@ -26,12 +26,15 @@
 #include <folly/Try.h>
 #include <folly/futures/Promise.h>
 #include <algorithm>
+#include <atomic>
+#include <cstddef>
 #include <cstring>
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
 #include <limits>
 #include <memory>
+#include <new>
 #include <numeric>
 #include <type_traits>
 #include <string>
@@ -672,6 +675,138 @@ ValidateSegmentSchemaCompatibility(
 
 //////////////////////////////    public C API wrappers    //////////////////////////////
 
+namespace {
+
+class ReadyFailedFuture final : public milvus::futures::IFuture {
+ public:
+    explicit ReadyFailedFuture(CStatus status) noexcept : status_(status) {
+    }
+
+    ~ReadyFailedFuture() override {
+        if (status_.error_msg != nullptr) {
+            std::free(const_cast<char*>(status_.error_msg));
+        }
+    }
+
+    void
+    cancel() noexcept override {
+    }
+
+    bool
+    isReady() noexcept override {
+        return true;
+    }
+
+    void
+    registerReadyCallback(CUnlockGoMutexFn unlockFn,
+                          CLockedGoMutex* mutex) noexcept override {
+        unlockFn(mutex);
+    }
+
+    std::pair<void*, CStatus>
+    leakyGet() noexcept override {
+        CStatus out = status_;
+        status_ = CStatus{0, nullptr};
+        return {nullptr, out};
+    }
+
+ private:
+    CStatus status_;
+};
+
+class PreallocatedOOMFuture final : public milvus::futures::IFuture {
+ public:
+    PreallocatedOOMFuture() noexcept = default;
+    ~PreallocatedOOMFuture() override = default;
+
+    void
+    cancel() noexcept override {
+    }
+
+    bool
+    isReady() noexcept override {
+        return true;
+    }
+
+    void
+    registerReadyCallback(CUnlockGoMutexFn unlockFn,
+                          CLockedGoMutex* mutex) noexcept override {
+        unlockFn(mutex);
+    }
+
+    std::pair<void*, CStatus>
+    leakyGet() noexcept override {
+        if (consumed_) {
+            return {nullptr, CStatus{0, nullptr}};
+        }
+        consumed_ = true;
+        constexpr const char kOOMMsg[] = "memory allocation failed";
+        char* msg = static_cast<char*>(std::malloc(sizeof(kOOMMsg)));
+        if (msg != nullptr) {
+            std::memcpy(msg, kOOMMsg, sizeof(kOOMMsg));
+        }
+        return {nullptr, CStatus{milvus::MemAllocateFailed, msg}};
+    }
+
+    static void
+    operator delete(void* ptr) noexcept;
+
+    static void
+    operator delete(void* ptr, std::size_t) noexcept {
+        operator delete(ptr);
+    }
+
+ private:
+    bool consumed_{false};
+};
+
+struct EmergencyOOMSlot {
+    alignas(PreallocatedOOMFuture) unsigned char storage[sizeof(
+        PreallocatedOOMFuture)];
+    std::atomic<bool> in_use{false};
+};
+
+constexpr std::size_t kEmergencyOOMSlots = 64;
+EmergencyOOMSlot g_emergency_oom_slots[kEmergencyOOMSlots];
+
+void
+PreallocatedOOMFuture::operator delete(void* ptr) noexcept {
+    for (auto& slot : g_emergency_oom_slots) {
+        if (ptr == static_cast<void*>(slot.storage)) {
+            slot.in_use.store(false, std::memory_order_release);
+            return;
+        }
+    }
+}
+
+CFuture*
+AcquirePreallocatedOOMCFuture() noexcept {
+    for (auto& slot : g_emergency_oom_slots) {
+        if (!slot.in_use.exchange(true, std::memory_order_acq_rel)) {
+            auto* fut = ::new (static_cast<void*>(slot.storage))
+                PreallocatedOOMFuture();
+            return static_cast<CFuture*>(static_cast<void*>(
+                static_cast<milvus::futures::IFuture*>(fut)));
+        }
+    }
+    return nullptr;
+}
+
+CFuture*
+MakeReadyFailedCFuture(CStatus status) noexcept {
+    auto* failed = new (std::nothrow) ReadyFailedFuture(status);
+    if (failed == nullptr) {
+        if (status.error_msg != nullptr) {
+            std::free(const_cast<char*>(status.error_msg));
+        }
+        return AcquirePreallocatedOOMCFuture();
+    }
+    return static_cast<CFuture*>(
+        static_cast<void*>(static_cast<milvus::futures::IFuture*>(failed)));
+}
+
+}  // namespace
+
 CFuture*  // Future<milvus::SearchResult*>
 AsyncSearch(CTraceContext c_trace,
             CSegmentInterface c_segment,
@@ -683,6 +818,59 @@ AsyncSearch(CTraceContext c_trace,
             uint64_t entity_ttl_physical_time_us,
             bool filter_only,
             bool enable_expr_cache) {
+    return AsyncSearchWithClusterHints(c_trace,
+                                       c_segment,
+                                       c_plan,
+                                       c_placeholder_group,
+                                       timestamp,
+                                       consistency_level,
+                                       collection_ttl,
+                                       entity_ttl_physical_time_us,
+                                       filter_only,
+                                       enable_expr_cache,
+                                       0,
+                                       0,
+                                       nullptr,
+                                       0,
+                                       nullptr,
+                                       nullptr,
+                                       0,
+                                       nullptr,
+                                       nullptr,
+                                       nullptr);
+}
+
+CFuture*  // Future<milvus::SearchResult*>
+AsyncSearchWithClusterHints(CTraceContext c_trace,
+                            CSegmentInterface c_segment,
+                            CSearchPlan c_plan,
+                            CPlaceholderGroup c_placeholder_group,
+                            uint64_t timestamp,
+                            int32_t consistency_level,
+                            uint64_t collection_ttl,
+                            uint64_t entity_ttl_physical_time_us,
+                            bool filter_only,
+                            bool enable_expr_cache,
+                            int64_t expected_rows,
+                            int64_t field_id,
+                            const uint8_t* presence,
+                            int64_t nq,
+                            const int64_t* boundaries,
+                            const int32_t* cluster_ids,
+                            int64_t cluster_count,
+                            const int64_t* total_mccc,
+                            const int64_t* budget_k,
+                            const int32_t* minimal_k) try {
+    auto cluster_hints = milvus::CopyClusterSearchHints(expected_rows,
+                                                        field_id,
+                                                        presence,
+                                                        nq,
+                                                        boundaries,
+                                                        cluster_ids,
+                                                        cluster_count,
+                                                        total_mccc,
+                                                        budget_k,
+                                                        minimal_k);
     auto segment = static_cast<milvus::segcore::SegmentInterface*>(c_segment);
     auto plan = static_cast<milvus::query::Plan*>(c_plan);
     auto phg_ptr = reinterpret_cast<const milvus::query::PlaceholderGroup*>(
@@ -699,7 +887,8 @@ AsyncSearch(CTraceContext c_trace,
          collection_ttl,
          entity_ttl_physical_time_us,
          filter_only,
-         enable_expr_cache](folly::CancellationToken cancel_token) {
+         enable_expr_cache,
+         cluster_hints](folly::CancellationToken cancel_token) {
             // save trace context into search_info
             auto& trace_ctx = plan->plan_node_->search_info_.trace_ctx_;
             trace_ctx.traceID = c_trace.traceID;
@@ -758,7 +947,8 @@ AsyncSearch(CTraceContext c_trace,
                                                 entity_ttl_physical_time_us,
                                                 filter_only,
                                                 enable_expr_cache,
-                                                span);
+                                                span,
+                                                cluster_hints);
             }
             search_result->read_lease_ = std::move(read_lease);
             if (!filter_only &&
@@ -776,6 +966,14 @@ AsyncSearch(CTraceContext c_trace,
 
     return static_cast<CFuture*>(static_cast<void*>(
         static_cast<milvus::futures::IFuture*>(future.release())));
+} catch (const std::bad_alloc& e) {
+    return MakeReadyFailedCFuture(
+        milvus::FailureCStatus(milvus::MemAllocateFailed, e.what()));
+} catch (const std::exception& e) {
+    return MakeReadyFailedCFuture(milvus::FailureCStatus(&e));
+} catch (...) {
+    return MakeReadyFailedCFuture(
+        milvus::FailureCStatus(milvus::UnexpectedError, "unknown exception"));
 }
 
 void

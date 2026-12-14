@@ -104,9 +104,13 @@ func (s *Server) executeAdvancedSearch(ctx context.Context, req *viewpb.SearchOn
 func (s *Server) executeSearch(ctx context.Context, req *viewpb.SearchOnViewRequest, searchReq *internalpb.SearchRequest, selection *viewpb.SegmentSelection) (retResp *internalpb.SearchResults, retErr error) {
 	totalTimer := workerQueryTotal.Begin()
 	defer totalTimer.EndError(&retErr)
+	hasClusterHints := !req.GetLegacyReq().GetIsAdvanced() &&
+		!req.GetExecutionOptions().GetFilterOnly() &&
+		len(req.GetVectorClusterHints()) > 0
+	acquireCtx := WithClusterHintsPresent(ctx, hasClusterHints)
 	acquireTimer := workerQueryAcquire.Begin()
 	tasks, err := s.provider.AcquireSearchSegmentTasks(
-		ctx,
+		acquireCtx,
 		qviews.FromProtoShardID(req.GetShardId()),
 		qviews.FromProtoQueryViewVersion(req.GetVersion()),
 		req.GetMvcc(),
@@ -122,8 +126,12 @@ func (s *Server) executeSearch(ctx context.Context, req *viewpb.SearchOnViewRequ
 		return emptySearchResults(searchReq), nil
 	}
 
-	if req.GetExecutionOptions() != nil {
-		tasks = &SearchTasksWithOptions{SearchSegmentTasks: tasks, Options: req.GetExecutionOptions()}
+	if req.GetExecutionOptions() != nil || len(req.GetVectorClusterHints()) > 0 {
+		tasks = &SearchTasksWithOptions{
+			SearchSegmentTasks: tasks,
+			Options:            req.GetExecutionOptions(),
+			VectorClusterHints: req.GetVectorClusterHints(),
+		}
 	}
 	executeTimer := workerQueryExecute.Begin()
 	result, err := s.scheduler.Search(ctx, tasks)

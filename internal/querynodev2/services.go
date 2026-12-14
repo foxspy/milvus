@@ -903,6 +903,11 @@ func (node *QueryNode) SearchSegments(ctx context.Context, req *querypb.SearchRe
 		node.manager.Collection.Unref(req.GetReq().GetCollectionID(), 1)
 	}()
 
+	if len(req.GetVectorClusterHints()) > 0 {
+		cloned := proto.Clone(req).(*querypb.SearchRequest)
+		cloned.VectorClusterHints = nil
+		req = cloned
+	}
 	task := tasks.NewSearchTask(searchCtx, collection, node.manager, req, node.serverID)
 
 	if err := node.scheduler.Add(task); err != nil {

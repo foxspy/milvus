@@ -9,12 +9,14 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/internal/views/worknode/handler"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
 
@@ -272,11 +274,15 @@ type fakeLocalOptimizer struct {
 	queryReq     *internalpb.RetrieveRequest
 	searchErr    error
 	queryErr     error
+	mutateSearch func(*internalpb.SearchRequest)
 }
 
 func (o *fakeLocalOptimizer) OptimizeSearch(_ context.Context, req *internalpb.SearchRequest) error {
 	o.searchCalled = true
 	o.searchReq = req
+	if o.mutateSearch != nil {
+		o.mutateSearch(req)
+	}
 	return o.searchErr
 }
 
@@ -284,4 +290,110 @@ func (o *fakeLocalOptimizer) OptimizeRetrieve(_ context.Context, req *internalpb
 	o.queryCalled = true
 	o.queryReq = req
 	return o.queryErr
+}
+
+func TestQNHandler_LocalOptimizerChangesProbeShape(t *testing.T) {
+	makePlanBytes := func(searchParams string) []byte {
+		blob, err := proto.Marshal(&planpb.PlanNode{
+			Node: &planpb.PlanNode_VectorAnns{
+				VectorAnns: &planpb.VectorANNS{
+					FieldId: 101,
+					QueryInfo: &planpb.QueryInfo{
+						Topk:         10,
+						MetricType:   "L2",
+						SearchParams: searchParams,
+					},
+				},
+			},
+		})
+		require.NoError(t, err)
+		return blob
+	}
+
+	mgr := newMockSegmentManager()
+	handles := []*mockSealedSegmentHandle{{id: 1001, partitionID: 10}}
+	mgr.queryHandles = []SealedSegmentHandle{handles[0]}
+	optimizer := &fakeLocalOptimizer{}
+	h := NewQNQueryViewHandler(mgr)
+	h.localOptimizer = optimizer
+
+	rc := &reportCollector{}
+	view := newPreparingQNView(1, 1)
+	key := view.QueryViewKey()
+	h.ApplyViews([]handler.ApplyView{{View: view, OnReport: rc.onReport}})
+	prep, _ := mgr.getAcquired(key)
+	prep.OnReady(map[int64][]int64{10: {1000, 1001}, 20: {2000}})
+
+	// 1. Unchanged probe shape keeps ProbeShapeInvalid == false.
+	tasks, err := h.AcquireSearchSegmentTasks(
+		context.Background(),
+		view.ShardID(),
+		key.QueryViewVersion,
+		&viewpb.QueryPlanMVCC{GrowingTimetick: 100, TransformingTimetick: 10},
+		&internalpb.SearchRequest{
+			CollectionID:       testCollectionID,
+			FieldId:            101,
+			Nq:                 1,
+			Topk:               10,
+			MetricType:         "L2",
+			SerializedExprPlan: makePlanBytes(`{"ef":64}`),
+		},
+		nil,
+	)
+	require.NoError(t, err)
+	require.Len(t, tasks.Tasks(), 1)
+	assert.False(t, tasks.Tasks()[0].(*QNSearchSegmentTask).ProbeShapeInvalid)
+	assert.True(t, tasks.Tasks()[0].(*QNSearchSegmentTask).ProbeShapeValidated)
+	require.NotNil(t, tasks.Tasks()[0].(*QNSearchSegmentTask).ViewKey)
+	assert.Equal(t, key, *tasks.Tasks()[0].(*QNSearchSegmentTask).ViewKey)
+	tasks.Release()
+
+	// 2. Local optimizer mutating nprobe invalidates ProbeShapeInvalid == true.
+	optimizer.mutateSearch = func(req *internalpb.SearchRequest) {
+		req.SerializedExprPlan = makePlanBytes(`{"nprobe":32}`)
+	}
+	tasks, err = h.AcquireSearchSegmentTasks(
+		context.Background(),
+		view.ShardID(),
+		key.QueryViewVersion,
+		&viewpb.QueryPlanMVCC{GrowingTimetick: 100, TransformingTimetick: 10},
+		&internalpb.SearchRequest{
+			CollectionID:       testCollectionID,
+			FieldId:            101,
+			Nq:                 1,
+			Topk:               10,
+			MetricType:         "L2",
+			SerializedExprPlan: makePlanBytes(`{"nprobe":8}`),
+		},
+		nil,
+	)
+	require.NoError(t, err)
+	require.Len(t, tasks.Tasks(), 1)
+	assert.True(t, tasks.Tasks()[0].(*QNSearchSegmentTask).ProbeShapeInvalid)
+	assert.True(t, tasks.Tasks()[0].(*QNSearchSegmentTask).ProbeShapeValidated)
+	tasks.Release()
+
+	// 3. Ordinary SearchOnView without cluster hints (WithClusterHintsPresent(ctx, false))
+	// skips RequestProbeShape plan/JSON decoding completely (ProbeShapeValidated == false).
+	optimizer.mutateSearch = nil
+	tasks, err = h.AcquireSearchSegmentTasks(
+		viewquery.WithClusterHintsPresent(context.Background(), false),
+		view.ShardID(),
+		key.QueryViewVersion,
+		&viewpb.QueryPlanMVCC{GrowingTimetick: 100, TransformingTimetick: 10},
+		&internalpb.SearchRequest{
+			CollectionID:       testCollectionID,
+			FieldId:            101,
+			Nq:                 1,
+			Topk:               10,
+			MetricType:         "L2",
+			SerializedExprPlan: []byte("not-unmarshaled-on-unhinted-fast-path"),
+		},
+		nil,
+	)
+	require.NoError(t, err)
+	require.Len(t, tasks.Tasks(), 1)
+	assert.False(t, tasks.Tasks()[0].(*QNSearchSegmentTask).ProbeShapeValidated)
+	assert.True(t, tasks.Tasks()[0].(*QNSearchSegmentTask).ProbeShapeInvalid)
+	tasks.Release()
 }

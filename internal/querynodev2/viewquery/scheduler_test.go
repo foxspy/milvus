@@ -10,14 +10,19 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
+	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/querynodev2/tasks"
 	readscheduler "github.com/milvus-io/milvus/internal/util/searchutil/scheduler"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	sharedviewquery "github.com/milvus-io/milvus/internal/views/viewquery"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -127,8 +132,9 @@ type pinnedReadProvider struct {
 	handle qnview.SealedSegmentHandle
 }
 
-func (p pinnedReadProvider) AcquireSearchSegmentTasks(_ context.Context, _ qviews.ShardID, _ qviews.QueryViewVersion, mvcc *viewpb.QueryPlanMVCC, req *internalpb.SearchRequest, _ *viewpb.SegmentSelection) (sharedviewquery.SearchSegmentTasks, error) {
-	return qnview.NewQNSearchSegmentTasks([]qnview.QNSearchSegmentTask{{Handle: p.handle, MVCC: mvcc, Request: req}}), nil
+func (p pinnedReadProvider) AcquireSearchSegmentTasks(_ context.Context, shardID qviews.ShardID, version qviews.QueryViewVersion, mvcc *viewpb.QueryPlanMVCC, req *internalpb.SearchRequest, _ *viewpb.SegmentSelection) (sharedviewquery.SearchSegmentTasks, error) {
+	viewKey := qviews.QueryViewKey{ShardID: shardID, QueryViewVersion: version}
+	return qnview.NewQNSearchSegmentTasks([]qnview.QNSearchSegmentTask{{ViewKey: &viewKey, Handle: p.handle, MVCC: mvcc, Request: req, ProbeShapeValidated: true}}), nil
 }
 
 func (p pinnedReadProvider) AcquireQuerySegmentTasks(_ context.Context, _ qviews.ShardID, _ qviews.QueryViewVersion, mvcc *viewpb.QueryPlanMVCC, req *internalpb.RetrieveRequest, _ *viewpb.SegmentSelection) (sharedviewquery.QuerySegmentTasks, error) {
@@ -191,6 +197,119 @@ func TestViewReadsRefusedByReadQueue(t *testing.T) {
 	require.ErrorIs(t, err, merr.ErrServiceTooManyRequests)
 	require.ErrorIs(t, viewerror.ConvertViewError("QueryOnView", viewerror.NewGRPCStatusFromError(err).Err()), merr.ErrServiceTooManyRequests)
 	require.Equal(t, 2, handle.releases)
+}
+
+func TestSearchOnViewPinnedTaskEnablesSchedulerCanMergeWithMatchingViewKey(t *testing.T) {
+	paramtable.Init()
+	cfg := paramtable.Get()
+	cfg.Save(cfg.QueryNodeCfg.MaxQueueWaitRatio.Key, "0.15")
+	t.Cleanup(func() {
+		cfg.Reset(cfg.QueryNodeCfg.MaxQueueWaitRatio.Key)
+	})
+
+	var captured []*tasks.SearchTask
+	executor := NewDirectSegmentTaskExecutor(1, func(task readscheduler.Task) error {
+		st, ok := task.(*tasks.SearchTask)
+		require.True(t, ok)
+		captured = append(captured, st)
+		return nil
+	})
+	sharedCollection := &segments.Collection{}
+	sharedQuerySeg := fakeSegmentWithIDAndLoadInfo{
+		id:       101,
+		loadInfo: &querypb.SegmentLoadInfo{SegmentID: 101, ClusterGroupId: 7, NumOfRows: 500},
+	}
+	handle := &releaseCountingHandle{
+		fakeSealedSegmentHandle: fakeSealedSegmentHandle{
+			id:      101,
+			segment: fakeReadableSegmentWithCollection{fakeReadableSegment: fakeReadableSegment{id: 101, vchannel: "v1", querySeg: sharedQuerySeg}, collection: sharedCollection},
+		},
+	}
+	server := sharedviewquery.NewServer(pinnedReadProvider{handle: handle}, NewScheduler(executor))
+	shard := &viewpb.ShardID{ReplicaId: 1, Vchannel: "v1"}
+	v1 := &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{StreamingVersion: 5}, QueryVersion: 1}
+	v2 := &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{StreamingVersion: 5}, QueryVersion: 2}
+	mvcc := &viewpb.QueryPlanMVCC{TransformingTimetick: 10}
+
+	planBytes, err := proto.Marshal(&planpb.PlanNode{
+		Node: &planpb.PlanNode_VectorAnns{
+			VectorAnns: &planpb.VectorANNS{
+				FieldId:   101,
+				QueryInfo: &planpb.QueryInfo{Topk: 5, MetricType: "L2"},
+			},
+		},
+	})
+	require.NoError(t, err)
+	phBytes, err := proto.Marshal(&commonpb.PlaceholderGroup{
+		Placeholders: []*commonpb.PlaceholderValue{{
+			Tag:    "$0",
+			Type:   commonpb.PlaceholderType_FloatVector,
+			Values: [][]byte{{0, 0, 0, 0}},
+		}},
+	})
+	require.NoError(t, err)
+	hint := &clusteringpb.VectorSegmentSearchHints{
+		SnapshotVersion: 3,
+		ClusterGroupId:  7,
+		FieldId:         101,
+		NumRows:         500,
+		Queries: []*clusteringpb.VectorQueryClusterHint{{
+			Mode:       clusteringpb.VectorQueryClusterHint_HINT_MODE_CLUSTER_LIST,
+			ClusterIds: []int32{5, 2},
+		}},
+	}
+
+	for _, ver := range []*viewpb.QueryViewVersion{v1, v1, v2} {
+		_, err := server.SearchOnView(t.Context(), &viewpb.SearchOnViewRequest{
+			ShardId: shard,
+			Version: ver,
+			Mvcc:    mvcc,
+			VectorClusterHints: map[int64]*clusteringpb.VectorSegmentSearchHints{
+				101: hint,
+			},
+			LegacyReq: &internalpb.SearchRequest{
+				CollectionID:       10,
+				FieldId:            101,
+				Nq:                 1,
+				Topk:               5,
+				MetricType:         "L2",
+				SerializedExprPlan: planBytes,
+				PlaceholderGroup:   phBytes,
+			},
+		})
+		require.NoError(t, err)
+	}
+	require.Len(t, captured, 3)
+	require.True(t, captured[0].CanMerge())
+	require.True(t, captured[1].CanMerge())
+	require.True(t, captured[2].CanMerge())
+	// Same QueryViewVersion + same physical segment instance merges cleanly, while different QueryViewVersion is rejected!
+	require.False(t, captured[0].Merge(captured[2]), "different QueryViewVersion must be rejected")
+	require.True(t, captured[0].Merge(captured[1]), "identical QueryViewVersion + physical segment must merge through SearchOnView")
+	require.Equal(t, 3, handle.releases)
+}
+
+type fakeReadableSegmentWithCollection struct {
+	fakeReadableSegment
+	collection *segments.Collection
+}
+
+func (s fakeReadableSegmentWithCollection) Collection() *segments.Collection {
+	return s.collection
+}
+
+type fakeSegmentWithIDAndLoadInfo struct {
+	segments.Segment
+	id       int64
+	loadInfo *querypb.SegmentLoadInfo
+}
+
+func (s fakeSegmentWithIDAndLoadInfo) ID() int64 {
+	return s.id
+}
+
+func (s fakeSegmentWithIDAndLoadInfo) LoadInfo() *querypb.SegmentLoadInfo {
+	return s.loadInfo
 }
 
 type fakeQNSegmentTaskExecutor struct {

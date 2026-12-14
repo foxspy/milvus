@@ -21,6 +21,7 @@ import "C"
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/cockroachdb/errors"
@@ -87,6 +88,9 @@ func Async(ctx context.Context, f CGOAsyncFunction, opts ...Opt) Future {
 	getCGOCaller().call(options.name, func() {
 		cFuturePtr = (*C.CFuture)(f())
 	})
+	if cFuturePtr == nil {
+		return newNilCFuture(ctx)
+	}
 
 	ctx, cancel := context.WithCancel(ctx)
 	future := &futureImpl{
@@ -202,3 +206,31 @@ func (f *futureImpl) blockUntilReady() {
 	// notify the future manager that the future is ready.
 	f.ctxCancel()
 }
+
+type nilCFuture struct {
+	ctx      context.Context
+	consumed atomic.Bool
+}
+
+func newNilCFuture(parent context.Context) Future {
+	ctx, cancel := context.WithCancel(parent)
+	cancel()
+	return &nilCFuture{ctx: ctx}
+}
+
+func (f *nilCFuture) Context() context.Context {
+	return f.ctx
+}
+
+func (f *nilCFuture) BlockUntilReady() {}
+
+func (f *nilCFuture) cancel(error) {}
+
+func (f *nilCFuture) BlockAndLeakyGet() (unsafe.Pointer, error) {
+	if !f.consumed.CompareAndSwap(false, true) {
+		return nil, merr.WrapErrServiceInternalMsg("future is already consumed")
+	}
+	return nil, merr.SegcoreError(int32(merr.CodeMemAllocateFailed), "nil CFuture returned by CGO")
+}
+
+func (f *nilCFuture) Release() {}

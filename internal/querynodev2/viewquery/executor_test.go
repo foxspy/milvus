@@ -8,10 +8,14 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
+	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -89,12 +93,13 @@ func TestDirectSegmentTaskExecutorQueryRejectsUnreadableSegment(t *testing.T) {
 }
 
 type fakeSearchTaskRunner struct {
-	collection *segments.Collection
-	segments   []segments.Segment
-	req        *querypb.SearchRequest
-	serverID   int64
-	result     *internalpb.SearchResults
-	err        error
+	collection    *segments.Collection
+	segments      []segments.Segment
+	req           *querypb.SearchRequest
+	serverID      int64
+	pinnedViewKey *qviews.QueryViewKey
+	result        *internalpb.SearchResults
+	err           error
 }
 
 func (r *fakeSearchTaskRunner) Search(ctx context.Context, collection *segments.Collection, selected []segments.Segment, req *querypb.SearchRequest, serverID int64) (*internalpb.SearchResults, error) {
@@ -103,6 +108,11 @@ func (r *fakeSearchTaskRunner) Search(ctx context.Context, collection *segments.
 	r.req = req
 	r.serverID = serverID
 	return r.result, r.err
+}
+
+func (r *fakeSearchTaskRunner) SearchPinnedView(ctx context.Context, viewKey qviews.QueryViewKey, collection *segments.Collection, selected []segments.Segment, req *querypb.SearchRequest, serverID int64) (*internalpb.SearchResults, error) {
+	r.pinnedViewKey = &viewKey
+	return r.Search(ctx, collection, selected, req, serverID)
 }
 
 type fakeQueryTaskRunner struct {
@@ -125,6 +135,7 @@ func (r *fakeQueryTaskRunner) Query(ctx context.Context, collection *segments.Co
 type fakeReadableSegment struct {
 	id       int64
 	vchannel string
+	querySeg segments.Segment
 }
 
 func (s fakeReadableSegment) ID() int64 {
@@ -160,7 +171,7 @@ func (s fakeReadableSegment) Release(context.Context) error {
 }
 
 func (s fakeReadableSegment) QuerySegment() segments.Segment {
-	return nil
+	return s.querySeg
 }
 
 func (s fakeReadableSegment) Collection() *segments.Collection {
@@ -209,4 +220,146 @@ func NewDirectSegmentTaskExecutorForTest(serverID int64, searchRunner SearchTask
 		searchRunner: searchRunner,
 		queryRunner:  queryRunner,
 	}
+}
+
+type fakeSegmentWithLoadInfo struct {
+	segments.Segment
+	loadInfo *querypb.SegmentLoadInfo
+}
+
+func (s fakeSegmentWithLoadInfo) LoadInfo() *querypb.SegmentLoadInfo {
+	return s.loadInfo
+}
+
+func TestDirectSegmentTaskExecutorChecksLocalSegmentHintBinding(t *testing.T) {
+	planBytes, err := proto.Marshal(&planpb.PlanNode{
+		Node: &planpb.PlanNode_VectorAnns{
+			VectorAnns: &planpb.VectorANNS{
+				FieldId: 101,
+				QueryInfo: &planpb.QueryInfo{
+					Topk:       10,
+					MetricType: "L2",
+				},
+			},
+		},
+	})
+	require.NoError(t, err)
+
+	legacyReq := &internalpb.SearchRequest{
+		CollectionID:       10,
+		FieldId:            101,
+		Nq:                 1,
+		Topk:               10,
+		MetricType:         "L2",
+		MvccTimestamp:      99,
+		SerializedExprPlan: planBytes,
+	}
+	mvcc := &viewpb.QueryPlanMVCC{GrowingTimetick: 101, TransformingTimetick: 99}
+
+	validHint := &clusteringpb.VectorSegmentSearchHints{
+		SnapshotVersion: 3,
+		ClusterGroupId:  7,
+		FieldId:         101,
+		NumRows:         500,
+		Queries: []*clusteringpb.VectorQueryClusterHint{
+			{
+				Mode:       clusteringpb.VectorQueryClusterHint_HINT_MODE_CLUSTER_LIST,
+				ClusterIds: []int32{4, 1},
+				TotalMccc:  200,
+				BudgetK:    50,
+				MinimalK:   20,
+			},
+		},
+	}
+	mismatchedGroupHint := proto.Clone(validHint).(*clusteringpb.VectorSegmentSearchHints)
+	mismatchedGroupHint.ClusterGroupId = 8
+
+	mismatchedRowsHint := proto.Clone(validHint).(*clusteringpb.VectorSegmentSearchHints)
+	mismatchedRowsHint.NumRows = 499
+
+	runner := &fakeSearchTaskRunner{result: &internalpb.SearchResults{NumQueries: 1}}
+	executor := NewDirectSegmentTaskExecutorForTest(100, runner, &fakeQueryTaskRunner{})
+	tasks := []qnview.QNSearchSegmentTask{
+		{
+			Handle: fakeSealedSegmentHandle{
+				id:      1,
+				segment: fakeReadableSegment{id: 1, vchannel: "v1", querySeg: fakeSegmentWithLoadInfo{loadInfo: &querypb.SegmentLoadInfo{SegmentID: 1, ClusterGroupId: 7, NumOfRows: 500}}},
+			},
+			Request: legacyReq,
+			MVCC:    mvcc,
+			Hint:    validHint,
+		},
+		{
+			Handle: fakeSealedSegmentHandle{
+				id:      2,
+				segment: fakeReadableSegment{id: 2, vchannel: "v1", querySeg: fakeSegmentWithLoadInfo{loadInfo: &querypb.SegmentLoadInfo{SegmentID: 2, ClusterGroupId: 7, NumOfRows: 500}}},
+			},
+			Request: legacyReq,
+			MVCC:    mvcc,
+			Hint:    mismatchedGroupHint,
+		},
+		{
+			Handle: fakeSealedSegmentHandle{
+				id:      3,
+				segment: fakeReadableSegment{id: 3, vchannel: "v1", querySeg: fakeSegmentWithLoadInfo{loadInfo: &querypb.SegmentLoadInfo{SegmentID: 3, ClusterGroupId: 7, NumOfRows: 500}}},
+			},
+			Request: legacyReq,
+			MVCC:    mvcc,
+			Hint:    mismatchedRowsHint,
+		},
+		{
+			Handle: fakeSealedSegmentHandle{
+				id:      4,
+				segment: fakeReadableSegment{id: 4, vchannel: "v1", querySeg: fakeSegmentWithLoadInfo{loadInfo: &querypb.SegmentLoadInfo{SegmentID: 4, ClusterGroupId: 7, NumOfRows: 500}}},
+			},
+			Request:           legacyReq,
+			MVCC:              mvcc,
+			Hint:              validHint,
+			ProbeShapeInvalid: true,
+		},
+	}
+
+	_, err = executor.Search(context.Background(), tasks)
+	require.NoError(t, err)
+	require.NotNil(t, runner.req)
+	require.Len(t, runner.req.GetVectorClusterHints(), 1, "only matching (field_id, cluster_group_id, num_rows) and valid ProbeShape should forward hints")
+	assert.Same(t, validHint, runner.req.GetVectorClusterHints()[1])
+
+	// Verify ProbeShapeValidated reuses provider validation without re-unmarshaling SerializedExprPlan,
+	// and ViewKey forwards through SearchPinnedView for QueryView NQ batch merging.
+	viewKey := qviews.QueryViewKey{
+		ShardID: qviews.ShardID{ReplicaID: 1, VChannel: "v1"},
+		QueryViewVersion: qviews.QueryViewVersion{
+			DataVersion:  qviews.DataVersion{StreamingVersion: 3, CompactVersion: 1},
+			QueryVersion: 2,
+		},
+	}
+	preValidatedReq := &internalpb.SearchRequest{
+		CollectionID:       10,
+		FieldId:            101,
+		Nq:                 1,
+		Topk:               10,
+		MetricType:         "L2",
+		MvccTimestamp:      99,
+		SerializedExprPlan: []byte("not-redecoded-when-ProbeShapeValidated-is-true"),
+	}
+	runner2 := &fakeSearchTaskRunner{result: &internalpb.SearchResults{NumQueries: 1}}
+	executor2 := NewDirectSegmentTaskExecutorForTest(100, runner2, &fakeQueryTaskRunner{})
+	_, err = executor2.Search(context.Background(), []qnview.QNSearchSegmentTask{{
+		ViewKey: &viewKey,
+		Handle: fakeSealedSegmentHandle{
+			id:      1,
+			segment: fakeReadableSegment{id: 1, vchannel: "v1", querySeg: fakeSegmentWithLoadInfo{loadInfo: &querypb.SegmentLoadInfo{SegmentID: 1, ClusterGroupId: 7, NumOfRows: 500}}},
+		},
+		Request:             preValidatedReq,
+		MVCC:                mvcc,
+		Hint:                validHint,
+		ProbeShapeInvalid:   false,
+		ProbeShapeValidated: true,
+	}})
+	require.NoError(t, err)
+	require.NotNil(t, runner2.pinnedViewKey)
+	assert.Equal(t, viewKey, *runner2.pinnedViewKey)
+	require.Len(t, runner2.req.GetVectorClusterHints(), 1)
+	assert.Same(t, validHint, runner2.req.GetVectorClusterHints()[1])
 }

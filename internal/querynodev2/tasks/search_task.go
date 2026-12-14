@@ -21,6 +21,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/function/chain"
 	"github.com/milvus-io/milvus/internal/util/searchutil/scheduler"
 	"github.com/milvus-io/milvus/internal/util/segcore"
+	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -54,6 +55,8 @@ type SearchTask struct {
 	collection       *segments.Collection
 	segmentManager   *segments.Manager
 	selected         []segments.Segment // pinned by the QueryView caller until Wait returns
+	pinnedView       qviews.QueryViewKey
+	hasPinnedView    bool
 	req              *querypb.SearchRequest
 	result           *internalpb.SearchResults
 	merged           bool
@@ -166,6 +169,22 @@ func NewSearchTaskOnSegments(ctx context.Context, collection *segments.Collectio
 	return t
 }
 
+// NewSearchTaskOnPinnedView binds execution to an explicit pinned QueryViewKey and physical segment
+// handles so concurrent requests targeting the exact same view generation and segment instances can merge.
+func NewSearchTaskOnPinnedView(
+	ctx context.Context,
+	viewKey qviews.QueryViewKey,
+	collection *segments.Collection,
+	selected []segments.Segment,
+	req *querypb.SearchRequest,
+	serverID int64,
+) *SearchTask {
+	t := NewSearchTaskOnSegments(ctx, collection, selected, req, serverID)
+	t.pinnedView = viewKey
+	t.hasPinnedView = true
+	return t
+}
+
 func (t *SearchTask) Execute() error {
 	return t.execute(t.selected)
 }
@@ -211,6 +230,11 @@ func (t *SearchTask) execute(selected []segments.Segment) (retErr error) {
 	err := t.combinePlaceHolderGroups()
 	if err != nil {
 		return err
+	}
+	if len(t.others) > 0 && t.hasClusterHints() {
+		cloned := proto.Clone(req).(*querypb.SearchRequest)
+		cloned.VectorClusterHints = t.combinedClusterHints()
+		req = cloned
 	}
 	searchReq, err := t.collection.NewSearchRequest(req, t.placeholderGroup)
 	if err != nil {
@@ -532,13 +556,61 @@ func (t *SearchTask) Merge(other *SearchTask) bool {
 
 // CanMerge reports whether the search can participate in scheduler batching.
 func (t *SearchTask) CanMerge() bool {
-	return t.selected == nil
+	if t.selected == nil {
+		return true
+	}
+	if !t.hasPinnedView || t.collection == nil {
+		return false
+	}
+	for _, seg := range t.selected {
+		if seg == nil {
+			return false
+		}
+	}
+	return true
+}
+
+func samePinnedSegments(a, b []segments.Segment) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	if len(a) == 0 {
+		return true
+	}
+	byID := make(map[int64]segments.Segment, len(a))
+	for _, seg := range a {
+		if seg == nil {
+			return false
+		}
+		if prev, dup := byID[seg.ID()]; dup && prev != seg {
+			return false
+		}
+		byID[seg.ID()] = seg
+	}
+	if len(byID) != len(b) {
+		return false
+	}
+	for _, seg := range b {
+		if seg == nil || byID[seg.ID()] != seg {
+			return false
+		}
+	}
+	return true
 }
 
 func (t *SearchTask) canMerge(other *SearchTask) bool {
-	// Even equal segment IDs may refer to handles from different view versions.
-	if t.selected != nil || other.selected != nil {
+	if (t.selected == nil) != (other.selected == nil) {
 		return false
+	}
+	if t.selected != nil {
+		// Even equal segment IDs may refer to handles from different view versions;
+		// require identical QueryViewKey, Collection, and non-nil physical Segment pointers.
+		if !t.CanMerge() || !other.CanMerge() ||
+			t.pinnedView != other.pinnedView ||
+			t.collection != other.collection ||
+			!samePinnedSegments(t.selected, other.selected) {
+			return false
+		}
 	}
 	var (
 		nq        = t.nq
@@ -578,7 +650,12 @@ func (t *SearchTask) canMerge(other *SearchTask) bool {
 		return false
 	}
 
-	return true
+	if t.req.GetReq().GetCollectionTtlTimestamps() != other.req.GetReq().GetCollectionTtlTimestamps() ||
+		t.req.GetReq().GetEntityTtlPhysicalTime() != other.req.GetReq().GetEntityTtlPhysicalTime() ||
+		t.req.GetReq().GetConsistencyLevel() != other.req.GetReq().GetConsistencyLevel() {
+		return false
+	}
+	return compatibleClusterHints(t, other)
 }
 
 // absorb adds other, which must be a standalone task, to this group without
