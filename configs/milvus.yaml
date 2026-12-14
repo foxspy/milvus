@@ -884,7 +884,7 @@ queryNode:
       maxParallelism: 1024 # Maximum number of tasks executed in parallel in the flowgraph
     dmlMicroBatch:
       maxMsgNum: 8 # Maximum number of DML messages in one micro-batch drained by query node data sync pipeline. The batcher only drains already buffered messages and does not wait for more messages.
-  enableSegmentPrune: false # use partition stats to prune data in search/query on shard delegator
+  enableSegmentPrune: true # use cluster stats or legacy partition stats to prune segments in search/query
   queryStreamBatchSize: 4194304 # return min batch size of stream query
   queryStreamMaxBatchSize: 134217728 # return max batch size of stream query
   enableSegmentFilter: true # Enable delegator-side segment filtering using PK predicates (min/max + bloom filter).
@@ -917,6 +917,35 @@ indexNode:
     buildParallel: 1
 
 dataCoord:
+  clusterIndex:
+    enable: false # Enable Cluster Index background tasks (Init / Shuffle / Refresh).
+    autoEnable: false # Enable automatic Cluster Index background patrol and scheduling.
+    initDataSizeMultiplierLimit: 10 # Minimum sorted L1 data size (multiplier of max segment size) required at ClusterStatsInit admission.
+    preferSegmentSizeRatio: 0.8 # Preferred target segment size ratio relative to max segment size for initial cluster grouping.
+    groupSplitSizeMultiplier: 1.0 # Multiplier on maxSegmentRows defining R_max_group for online Group Split.
+    groupDeleteRatio: 0.10 # Fraction of R_max_seg below which lineage-free groups shrink or merge.
+    maxActiveGroups: 384 # Maximum active writable groups per ClusterScope (plus 16 reserved turnover slots, 400 total).
+    shuffleL1Ratio: 0.10 # Minimum pending sorted L1 row ratio pendingL1 / (pendingL1 + currentL2) to trigger L1 Shuffle.
+    shuffleL1MaxWait: 86400 # Maximum wait duration in seconds (24h) before pending sorted L1 segments automatically trigger L1 Shuffle.
+    shuffleL1MaxBatchSegments: 128 # Maximum input L1 segments packed into a single L1 Shuffle batch.
+    shuffleCrossGroupThreshold: 0.05 # Cross-group migration ratio threshold (cross_group_ratio) to trigger L2 Shuffle.
+    shuffleCrossClusterThreshold: 0.15 # Cross-cluster switch ratio threshold (cross_cluster_ratio) to trigger Vector L2 Shuffle.
+    shuffleL2BatchRatio: 0.05 # Per-batch source-row slicing cap as a fraction of scope L2 rows for multi-group L2 Shuffle (not an accumulation threshold).
+    shuffleL2MaxInflightRatio: 0.10 # Per-scope in-flight plus awaiting-handoff L2 Shuffle source-row cap as a fraction of scope L2 rows.
+    shuffleL2MaxBatchSegments: 128 # Maximum input L2 segments packed into a single multi-group L2 Shuffle batch.
+    refreshPatrolInterval: 60 # Interval in seconds for ClusterStatsRefresh patrol checks.
+    refreshDeltaRatio: 0.15 # Changed rows / max(1, current_L2_rows) ratio threshold for ClusterStatsRefresh.
+    refreshMinDeltaRows: 10000 # Minimum open_batch changed rows required alongside refreshDeltaRatio.
+    maxPendingDeltaFiles: 512 # Maximum pending CompactionDelta files in open_batch before triggering ClusterStatsRefresh.
+    snapshotGCRetainVersions: 2 # Number of recent historical ClusterStatsSnapshot versions retained per scope.
+    snapshotGCRetainDuration: 600 # Retention duration in seconds for unreferenced ClusterStatsSnapshot directories.
+    vector:
+      trainSampleRatio: 0.10 # Fraction of input rows sampled for initial K-Means training, in (0, 1].
+      centroidGrowthExponent: 0.301 # Power-law exponent k in target centroid curve K*(N) = clamp(100K * (N / 100M)^k, minCentroids, maxCentroids).
+      minCentroids: 1000 # Minimum target centroids K_min for Vector Cluster Index.
+      maxCentroids: 1000000 # Maximum target centroids K_max for Vector Cluster Index.
+      centroidSplitRatio: 5.0 # Overload multiplier L_split = 5.0 * L_target above which writable centroids split.
+      centroidDeleteRatio: 0.05 # Residual shrink multiplier L_del = 0.05 * L_target below which unprotected centroids are disabled.
   channel:
     watchTimeoutInterval: 300 # Timeout on watching channels (in seconds). Datanode tickler update watch progress will reset timeout timer.
     legacyVersionWithoutRPCWatch: 2.4.1 # Datanodes <= this version are considered as legacy nodes, which doesn't have rpc based watch(). This is only used during rolling upgrade where legacy nodes won't get new channels
@@ -1997,10 +2026,21 @@ streaming:
   replication:
     pendingMessagesQueueLength: 128 # The capacity of pending message queue for each replication stream client.
     pendingMessagesQueueMaxSize: 134217728 # The maximum size (in bytes) of pending message queue for each replication stream client. Default is 128MB.
+  clusterHeadCacheCapacity: 256 # Maximum number of unpinned HeadSnapshotBinding entries retained in StreamingNode LRU cache.
+  clusterHeadMaxMemoryMB: 512 # Soft memory budget in MiB for unpinned HeadSnapshotBinding entries in StreamingNode LRU cache.
 
 # Any configuration related to the knowhere vector search engine
 knowhere:
   enable: true # When enable this configuration, the index parameters defined following will be automatically populated as index parameters, without requiring user input.
+  cluster:
+    type: KMEANS # Knowhere clustering implementation used by Vector Cluster Index.
+    enableRouting: true # Control whether vector queries use Cluster Index routing and per-segment candidate budget.
+    queryHeadTopK: 16 # Default number of non-empty centroids probed in HeadIndex.
+    querySegmentBudget: 5.0 # Total segment candidate budget multiplier c for budget_k = ceil(c * topK).
+    querySegmentMinimalK: 20 # Minimum per-segment search candidate floor minimal_k.
+    querySearchOnGroupHit: true # Search segments in a hit Group with minimal scope even when the segment lacks the specific probed centroids.
+    index:
+      index_type: HNSW # Index type for the snapshot cluster head index (falls back to FLAT when num_centroids == 1).
   AISAQ:
     build:
       max_degree: 56 # Maximum degree of the Vamana graph
