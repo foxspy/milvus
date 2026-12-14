@@ -560,20 +560,19 @@ ExecPlanNodeVisitor::visit(VectorPlanNode& node) {
             !si.iterative_filter_execution &&
             !si.iterator_v2_info_.has_value() &&
             !milvus::exec::UseVectorIterator(si) &&
-            !si.search_params_.contains("radius") &&
-            !si.metric_type_.empty() &&
+            !si.search_params_.contains("radius") && !si.metric_type_.empty() &&
             segment->get_row_count() == cluster_hints_->expected_rows &&
             cluster_hints_->Valid(
                 cluster_hints_->expected_rows, field_id.get(), nq)) {
             const auto& field_meta =
                 segment->get_schema_snapshot()->operator[](field_id);
             if (IsDenseFloatVectorDataType(field_meta.get_data_type())) {
-                const bool all_empty = std::all_of(
-                    cluster_hints_->queries.begin(),
-                    cluster_hints_->queries.end(),
-                    [](const auto& q) {
-                        return q.has_value() && q->clusters.empty();
-                    });
+                const bool all_empty =
+                    std::all_of(cluster_hints_->queries.begin(),
+                                cluster_hints_->queries.end(),
+                                [](const auto& q) {
+                                    return q.has_value() && q->clusters.empty();
+                                });
                 if (all_empty) {
                     // Verify the sealed segment's vector index on field_id is a supported
                     // CPU ANN index (never FLAT / INDEX_FAISS_IDMAP or unsupported GPU index).

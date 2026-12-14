@@ -14,18 +14,18 @@ import (
 )
 
 type knowhereConfig struct {
-	Enable                      ParamItem  `refreshable:"true"`
-	IndexParam                  ParamGroup `refreshable:"true"`
-	ClusterType                 ParamItem  `refreshable:"true"`
-	ClusterEnableRouting        ParamItem  `refreshable:"true"`
-	ClusterQueryHeadTopK        ParamItem  `refreshable:"true"`
+	Enable                       ParamItem  `refreshable:"true"`
+	IndexParam                   ParamGroup `refreshable:"true"`
+	ClusterType                  ParamItem  `refreshable:"true"`
+	ClusterEnableRouting         ParamItem  `refreshable:"true"`
+	ClusterQueryHeadTopK         ParamItem  `refreshable:"true"`
 	ClusterQuerySegmentBudget    ParamItem  `refreshable:"true"`
 	ClusterQuerySegmentMinimalK  ParamItem  `refreshable:"true"`
 	ClusterQuerySearchOnGroupHit ParamItem  `refreshable:"true"`
-	AnalyzeParam                ParamGroup `refreshable:"true"`
-	CompactionPlanParam         ParamGroup `refreshable:"true"`
-	ClusterIndexType            ParamItem  `refreshable:"true"`
-	ClusterIndexParam           ParamGroup `refreshable:"true"`
+	AnalyzeParam                 ParamGroup `refreshable:"true"`
+	CompactionPlanParam          ParamGroup `refreshable:"true"`
+	ClusterIndexType             ParamItem  `refreshable:"true"`
+	ClusterIndexParam            ParamGroup `refreshable:"true"`
 }
 
 const (

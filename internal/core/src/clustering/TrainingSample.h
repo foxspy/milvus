@@ -53,9 +53,7 @@ using TrainingBatchVisitor =
 using BinlogVisitor = std::function<void(int64_t, const TrainingBatchVisitor&)>;
 
 int64_t
-TrainingSampleRows(int64_t rows,
-                   int64_t clusters,
-                   double sample_ratio = 0.10);
+TrainingSampleRows(int64_t rows, int64_t clusters, double sample_ratio = 0.10);
 
 // Select physical V2 row groups and V3 chunks across the entire frozen input.
 // NULL vector rows are automatically skipped; destination (when non-null) has space

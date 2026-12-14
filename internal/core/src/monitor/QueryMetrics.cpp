@@ -21,20 +21,22 @@ namespace milvus::monitor {
 
 void
 ObserveClusterLeaf(int64_t hinted, int64_t empty, int64_t ordinary) {
-    static auto& batches =
-        prometheus::BuildCounter()
-            .Name("internal_cluster_leaf_batches_total")
-            .Help("Sealed leaf batch decisions for requests carrying cluster hints.")
-            .Register(getPrometheusClient().GetRegistry());
+    static auto& batches = prometheus::BuildCounter()
+                               .Name("internal_cluster_leaf_batches_total")
+                               .Help(
+                                   "Sealed leaf batch decisions for requests "
+                                   "carrying cluster hints.")
+                               .Register(getPrometheusClient().GetRegistry());
     static auto& applied_batch = batches.Add({{"outcome", "applied"}});
     static auto& pruned_batch = batches.Add({{"outcome", "pruned"}});
     static auto& ordinary_batch = batches.Add({{"outcome", "fallback"}});
     static auto& mixed_batch = batches.Add({{"outcome", "mixed"}});
-    static auto& queries =
-        prometheus::BuildCounter()
-            .Name("internal_cluster_leaf_queries_total")
-            .Help("Query vectors per sealed leaf decision for requests carrying cluster hints.")
-            .Register(getPrometheusClient().GetRegistry());
+    static auto& queries = prometheus::BuildCounter()
+                               .Name("internal_cluster_leaf_queries_total")
+                               .Help(
+                                   "Query vectors per sealed leaf decision for "
+                                   "requests carrying cluster hints.")
+                               .Register(getPrometheusClient().GetRegistry());
     static auto& hinted_query = queries.Add({{"outcome", "hinted"}});
     static auto& empty_query = queries.Add({{"outcome", "empty"}});
     static auto& ordinary_query = queries.Add({{"outcome", "fallback"}});

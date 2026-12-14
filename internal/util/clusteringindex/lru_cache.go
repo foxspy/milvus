@@ -162,7 +162,10 @@ func (c *ProcessHeadCache) Acquire(
 		}
 		c.inflight[key] = call
 		c.mu.Unlock()
-		go c.runSingleflightLoad(loadCtx, key, call, cm, snapshot)
+		go func() {
+			defer cancelLoad()
+			c.runSingleflightLoad(loadCtx, key, call, cm, snapshot)
+		}()
 	}
 
 	select {
@@ -204,8 +207,6 @@ func (c *ProcessHeadCache) runSingleflightLoad(
 	cm storage.ChunkManager,
 	snapshot *clusteringpb.ClusterStatsSnapshot,
 ) {
-	defer call.cancelLoad()
-
 	idx, err := Load(loadCtx, cm, snapshot)
 	if err != nil {
 		c.mu.Lock()

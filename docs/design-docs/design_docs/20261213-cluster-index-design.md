@@ -453,7 +453,7 @@ During `QueryView` `Preparing -> Up`, `clusterViewModule` prepares an immutable
      - Segments in `FallbackGroups` or unknown groups receive `HINT_MODE_UNCONSTRAINED_FALLBACK` (`minimal_k = 0`) and shrink `eff_total = 0`.
      - **Unhit Group (`len(probedByGroup[gid]) == 0`)**: unconditionally receives `HINT_MODE_PRUNED_EMPTY` regardless of whether the segment is indexed or has a `SegmentMCCC` entry.
      - **Hit Group (`len(probedByGroup[gid]) > 0`)**:
-       - When `segHitCIDs = [cid in probedByGroup[gid] | MCCC[seg][cid] > 0]` is non-empty, emits `HINT_MODE_CLUSTER_LIST` with **distance-ordered** `segHitCIDs` and `(total_mccc, budget_k, minimal_k)`. `maxHintEntries` (`1,048,576`) counts **only** `len(segHitCIDs)` across `HINT_MODE_CLUSTER_LIST` hints (`PRUNED_EMPTY` and `UNCONSTRAINED_FALLBACK` carry 0 cluster IDs and consume 0 budget).
+       - When `segHitCIDs = [cid in probedByGroup[gid] | MCCC[seg][cid] > 0]` is non-empty, emits `HINT_MODE_CLUSTER_LIST` with **distance-ordered** `segHitCIDs` and `(total_mccc, budget_k, minimal_k)`. `maxHintSlots` (`2,097,152`) bounds total `(query, segment)` hint slots allocated per request before hint construction, and `maxHintEntries` (`1,048,576`) counts `len(segHitCIDs)` across `HINT_MODE_CLUSTER_LIST` hints (`PRUNED_EMPTY` and `UNCONSTRAINED_FALLBACK` carry 0 cluster IDs and consume 0 entry budget).
        - When `segHitCIDs` is empty (the group was hit, so nearby vectors may reside in this segment even though none of the probed `cid`s appear in this segment's MCLV summary): if `knowhere.cluster.querySearchOnGroupHit == true` (default), emits `HINT_MODE_UNCONSTRAINED_FALLBACK` carrying `minimal_k = max(1, querySegmentMinimalK)` (never passing nonexistent `cluster_ids` that would cause Knowhere `ClusterLayout` to return 0 hits on empty `entry_points`); if `querySearchOnGroupHit == false`, emits `HINT_MODE_PRUNED_EMPTY` regardless of index presence.
      - **Per-segment `SegmentSelection` stripping**: at the end of `RoutePinnedView`, every clustered segment whose hints are `HINT_MODE_PRUNED_EMPTY` across all `nq` queries is removed individually from `worker.SegmentSelection` and `worker.VectorClusterHints` on each `QueryWorkNode` (and any `QueryWorkNode` left with zero surviving segments is dropped from `plan.WorkNodes`, skipping Phase-2 RPCs).
 - **Scalar & `IS NULL` / `IS NOT NULL` Phase-1 Pruning**:
@@ -521,7 +521,7 @@ During `QueryView` `Preparing -> Up`, `clusterViewModule` prepares an immutable
 | `knowhere.cluster.querySearchOnGroupHit` | `true` | Yes | Search segments in a hit Group with minimal scope even when the segment lacks the specific probed centroids (`false` skips them regardless of index presence) |
 | `streaming.clusterHeadCacheCapacity` | `256` | Yes | Max unpinned `HeadSnapshotBinding` entries cached per StreamingNode vchannel |
 | `streaming.clusterHeadMaxMemoryMB` | `512` | Yes | Max unpinned `HeadIndex` memory budget (MiB) per StreamingNode vchannel |
-| `queryNode.enableSegmentPrune` | `true` | Yes | Enable Phase-1 scalar range and vector/scalar `IS [NOT] NULL` segment pruning |
+| `queryNode.enableClusterIndexPrune` | `true` | Yes | Enable Phase-1 Cluster Index scalar range and vector/scalar `IS [NOT] NULL` segment pruning |
 
 ### Key Prometheus Metrics
 

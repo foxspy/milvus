@@ -69,11 +69,6 @@ class IVectorReader {
     RefineEnabled() const = 0;
 
     virtual bool
-    HasClusterSearchLayout(int64_t /*rows*/) const {
-        return false;
-    }
-
-    virtual bool
     MatchesClusterExpectedRows(int64_t /*rows*/) const {
         return false;
     }

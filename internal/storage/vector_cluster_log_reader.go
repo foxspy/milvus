@@ -18,9 +18,10 @@ package storage
 
 import (
 	"context"
-	"errors"
 	"io"
 	"math"
+
+	"github.com/cockroachdb/errors"
 
 	"github.com/milvus-io/milvus/internal/util/clusterparquet"
 	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"

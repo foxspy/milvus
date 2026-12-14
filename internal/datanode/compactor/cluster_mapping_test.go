@@ -81,7 +81,7 @@ func buildVectorSnapshotFixture(
 		Version:        version,
 		AnalyzeVersion: 1,
 		DataType:       dataType,
-		Groups:        groups,
+		Groups:         groups,
 		Spec: &clusteringpb.ClusterStatsSnapshot_Vector{
 			Vector: &clusteringpb.VectorClusterSpec{
 				MetricType:        metricType,
@@ -178,9 +178,10 @@ func testVectorShuffleThroughSortAndMix(t *testing.T, version int64) {
 		for _, pk := range keys {
 			value := fixture.genTestValue(pk)
 			ts := now
-			if pk == 3 {
+			switch pk {
+			case 3:
 				ts = now.Add(-3 * time.Hour)
-			} else if pk == 4 {
+			case 4:
 				ts = now.Add(-90 * time.Minute)
 			}
 			row := value.Value.(map[int64]interface{})
@@ -238,8 +239,8 @@ func testVectorShuffleThroughSortAndMix(t *testing.T, version int64) {
 	require.NoError(t, err)
 	require.Len(t, result.GetSegments(), 2)
 	require.Greater(t, result.GetClusterDeltaLogId(), int64(0))
-	require.Zero(t, result.GetGroupRowDeltas()[7])           // normal Vector group deltas live in <delta_log_id>.parquet
-	require.EqualValues(t, 4, result.GetChangedRows())       // 3 L1 new + 1 L2 deleted (internal L2->L2 moves excluded)
+	require.Zero(t, result.GetGroupRowDeltas()[7])     // normal Vector group deltas live in <delta_log_id>.parquet
+	require.EqualValues(t, 4, result.GetChangedRows()) // 3 L1 new + 1 L2 deleted (internal L2->L2 moves excluded)
 
 	deltaPath := metautil.BuildClusterDeltaPath(root, scope, result.GetClusterDeltaLogId())
 	deltaBlob, err := cm.Read(ctx, deltaPath)
@@ -525,7 +526,7 @@ func TestWorkerShuffleDrainingScalarSpecialAndTwoTier(t *testing.T) {
 		Version:        50,
 		AnalyzeVersion: 1,
 		DataType:       schema.Fields[0].DataType,
-		Groups:        scalarGroups,
+		Groups:         scalarGroups,
 		Spec: &clusteringpb.ClusterStatsSnapshot_Scalar{
 			Scalar: &clusteringpb.ScalarClusterSpec{
 				Ranges: scalarRanges,

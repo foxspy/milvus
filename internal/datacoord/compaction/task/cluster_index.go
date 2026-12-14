@@ -18,10 +18,10 @@ package task
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 
+	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -367,7 +367,7 @@ func wrapClusterSnapshotPlanReadError(err error, snapPath string) error {
 	if errors.Is(err, merr.ErrDataIntegrity) || errors.Is(err, merr.ErrParameterInvalid) || errors.Is(err, merr.ErrIllegalCompactionPlan) {
 		return err
 	}
-	return fmt.Errorf("%w: active cluster snapshot %s: %w", errRetryableClusterSnapshotPlanRead, snapPath, err)
+	return merr.Wrap(errors.Mark(err, errRetryableClusterSnapshotPlanRead), fmt.Sprintf("active cluster snapshot %s", snapPath))
 }
 
 // populateL2CompactionClusterPlanFields populates ClusteringKeyField, VectorClusterMetricType,

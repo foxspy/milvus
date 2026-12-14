@@ -14,15 +14,13 @@ import (
 // OptimizePlan makes one global decision per subrequest before grouping work by
 // QN. Statistics and topology belong to the leased View, never a latest lookup.
 func (o globalOptimizer) OptimizePlan(ctx context.Context, plan *viewpb.QueryPlan, view *viewpb.QueryViewOfShard) (*viewpb.GlobalOptimizerExecutionSummary, error) {
-	if !paramtable.Get().QueryNodeCfg.EnableSegmentPrune.GetAsBool() {
-		return nil, nil
-	}
-	hasPartitionStats := len(o.partitionStats) != 0
+	cfg := &paramtable.Get().QueryNodeCfg
+	hasPartitionStats := cfg.EnableSegmentPrune.GetAsBool() && len(o.partitionStats) != 0
 	isTimeTravel := plan.GetMvcc() != nil && view.GetMeta() != nil &&
 		plan.GetMvcc().GetTransformingTimetick() > 0 &&
 		view.GetMeta().GetTransformStartAfterTimetick() > 0 &&
 		plan.GetMvcc().GetTransformingTimetick() < view.GetMeta().GetTransformStartAfterTimetick()
-	hasClusterSnapshots := !isTimeTravel && o.clusterView != nil && len(o.clusterView.Partitions) != 0
+	hasClusterSnapshots := !isTimeTravel && cfg.EnableClusterIndexPrune.GetAsBool() && o.clusterView != nil && len(o.clusterView.Partitions) != 0
 	if !hasPartitionStats && !hasClusterSnapshots {
 		return nil, nil
 	}

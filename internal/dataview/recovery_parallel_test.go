@@ -576,7 +576,7 @@ func TestDataViewMembershipEqualMatchesCanonicalClones(t *testing.T) {
 		"schema":          func(v *viewpb.DataViewOfCollection) { v.SchemaVersion++ },
 		"growing":         func(v *viewpb.DataViewOfCollection) { v.Shards[0].GrowingTransformStartAfterTimetick++ },
 		"compacted":       func(v *viewpb.DataViewOfCollection) { v.Shards[0].CompactedTransformStartAfterTimetick++ },
-		"stats": func(v *viewpb.DataViewOfCollection) { partition(v).PartitionStatsVersion++ },
+		"stats":           func(v *viewpb.DataViewOfCollection) { partition(v).PartitionStatsVersion++ },
 		"cluster-stats": func(v *viewpb.DataViewOfCollection) {
 			partition(v).ClusterStats = []*clusteringpb.ClusterSnapshotRef{
 				{Scope: &clusteringpb.ClusterScope{FieldId: 100}, Version: 1},
@@ -589,7 +589,7 @@ func TestDataViewMembershipEqualMatchesCanonicalClones(t *testing.T) {
 				{Scope: &clusteringpb.ClusterScope{FieldId: 100}, Version: 1},
 			}
 		},
-		"manifest":        func(v *viewpb.DataViewOfCollection) { partition(v).SegmentManifestVersions[1]++ },
+		"manifest": func(v *viewpb.DataViewOfCollection) { partition(v).SegmentManifestVersions[1]++ },
 		"required-streaming-version": func(v *viewpb.DataViewOfCollection) {
 			v.Shards[0].RequiredStreamingVersion++
 		},

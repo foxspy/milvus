@@ -383,12 +383,12 @@ func TestRemoveTasksByChannelReleasesClusterShuffleAndDeltaLedgerInflight(t *tes
 
 	// Task 801: L2 Shuffle on group 501 (baseVer=1), scheduled into executingTasks.
 	require.NoError(t, inspector.EnqueueCompaction(&datapb.CompactionTask{
-		PlanID:               801,
-		TriggerID:            1,
-		Type:                 datapb.CompactionType_ClusterShuffleCompaction,
-		CollectionID:         10,
-		PartitionID:          20,
-		Channel:              "ch-1",
+		PlanID:                801,
+		TriggerID:             1,
+		Type:                  datapb.CompactionType_ClusterShuffleCompaction,
+		CollectionID:          10,
+		PartitionID:           20,
+		Channel:               "ch-1",
 		InputSegments:         []int64{3001},
 		Schema:                schema,
 		ClusteringKeyField:    ckField,

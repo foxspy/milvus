@@ -99,20 +99,35 @@ func TestSnapshotStableIDRoundTrip(t *testing.T) {
 
 func TestSnapshotMalformedPersistedState(t *testing.T) {
 	for name, mutate := range map[string]func(*clusteringpb.ClusterStatsSnapshot){
-		"missing scope":             func(s *clusteringpb.ClusterStatsSnapshot) { s.Scope = nil },
-		"zero analyze_version":      func(s *clusteringpb.ClusterStatsSnapshot) { s.AnalyzeVersion = 0 },
-		"missing head":              func(s *clusteringpb.ClusterStatsSnapshot) { s.GetVector().HeadIndexFiles = nil },
-		"zero centroids":            func(s *clusteringpb.ClusterStatsSnapshot) { s.GetVector().NumCentroids = 0 },
-		"mismatched sum":            func(s *clusteringpb.ClusterStatsSnapshot) { s.GetVector().NumCentroids = 99 },
-		"missing groups":            func(s *clusteringpb.ClusterStatsSnapshot) { s.Groups = nil },
-		"unsorted groups":           func(s *clusteringpb.ClusterStatsSnapshot) { s.Groups[0].GroupId = 9 },
-		"unknown format":            func(s *clusteringpb.ClusterStatsSnapshot) { s.FormatVersion++ },
-		"missing spec":              func(s *clusteringpb.ClusterStatsSnapshot) { s.Spec = nil },
-		"all draining":              func(s *clusteringpb.ClusterStatsSnapshot) { s.Groups[0].DisableVersion = 3; s.Groups[0].CrossGroupRatio = 1; s.Groups[0].CrossClusterRatio = 1; s.Groups[1].DisableVersion = 3; s.Groups[1].CrossGroupRatio = 1; s.Groups[1].CrossClusterRatio = 1 },
-		"0-row draining ratio != 1": func(s *clusteringpb.ClusterStatsSnapshot) { s.Groups[0].DisableVersion = 3; s.Groups[0].GroupTotalRows = 0; s.Groups[0].CrossGroupRatio = 0; s.Groups[0].CrossClusterRatio = 0 },
-		"bad ratio order":           func(s *clusteringpb.ClusterStatsSnapshot) { s.Groups[0].CrossGroupRatio = 0.5; s.Groups[0].CrossClusterRatio = 0.2 },
-		"orphan lineage":            func(s *clusteringpb.ClusterStatsSnapshot) { s.Groups[1].FromGroupIds = []int64{7} },
-		"bad disabled count":        func(s *clusteringpb.ClusterStatsSnapshot) { s.Groups[0].DisabledCentroids = s.Groups[0].TotalCentroids },
+		"missing scope":        func(s *clusteringpb.ClusterStatsSnapshot) { s.Scope = nil },
+		"zero analyze_version": func(s *clusteringpb.ClusterStatsSnapshot) { s.AnalyzeVersion = 0 },
+		"missing head":         func(s *clusteringpb.ClusterStatsSnapshot) { s.GetVector().HeadIndexFiles = nil },
+		"zero centroids":       func(s *clusteringpb.ClusterStatsSnapshot) { s.GetVector().NumCentroids = 0 },
+		"mismatched sum":       func(s *clusteringpb.ClusterStatsSnapshot) { s.GetVector().NumCentroids = 99 },
+		"missing groups":       func(s *clusteringpb.ClusterStatsSnapshot) { s.Groups = nil },
+		"unsorted groups":      func(s *clusteringpb.ClusterStatsSnapshot) { s.Groups[0].GroupId = 9 },
+		"unknown format":       func(s *clusteringpb.ClusterStatsSnapshot) { s.FormatVersion++ },
+		"missing spec":         func(s *clusteringpb.ClusterStatsSnapshot) { s.Spec = nil },
+		"all draining": func(s *clusteringpb.ClusterStatsSnapshot) {
+			s.Groups[0].DisableVersion = 3
+			s.Groups[0].CrossGroupRatio = 1
+			s.Groups[0].CrossClusterRatio = 1
+			s.Groups[1].DisableVersion = 3
+			s.Groups[1].CrossGroupRatio = 1
+			s.Groups[1].CrossClusterRatio = 1
+		},
+		"0-row draining ratio != 1": func(s *clusteringpb.ClusterStatsSnapshot) {
+			s.Groups[0].DisableVersion = 3
+			s.Groups[0].GroupTotalRows = 0
+			s.Groups[0].CrossGroupRatio = 0
+			s.Groups[0].CrossClusterRatio = 0
+		},
+		"bad ratio order": func(s *clusteringpb.ClusterStatsSnapshot) {
+			s.Groups[0].CrossGroupRatio = 0.5
+			s.Groups[0].CrossClusterRatio = 0.2
+		},
+		"orphan lineage":     func(s *clusteringpb.ClusterStatsSnapshot) { s.Groups[1].FromGroupIds = []int64{7} },
+		"bad disabled count": func(s *clusteringpb.ClusterStatsSnapshot) { s.Groups[0].DisabledCentroids = s.Groups[0].TotalCentroids },
 	} {
 		t.Run(name, func(t *testing.T) {
 			source := testSnapshot()

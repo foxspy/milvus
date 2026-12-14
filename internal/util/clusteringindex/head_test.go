@@ -60,7 +60,7 @@ func headFixture(t *testing.T, dtype schemapb.DataType, metric string) (storage.
 		Version:        7,
 		AnalyzeVersion: 1,
 		DataType:       dtype,
-		Groups:        groups,
+		Groups:         groups,
 		Spec: &clusteringpb.ClusterStatsSnapshot_Vector{
 			Vector: &clusteringpb.VectorClusterSpec{
 				MetricType:        metric,

@@ -121,16 +121,17 @@ func MarshalCentroidsParquet(
 	}
 	d := int(dim)
 	disabledInGroup := make(map[clusterutil.ClusterKey]struct{})
+	var prev clusterutil.CentroidRow
 	for i, r := range rows {
 		if r.GroupID <= 0 || r.ClusterLocalID <= 0 || r.ClusterLocalID == math.MaxInt32 {
 			return nil, merr.WrapErrServiceInternalMsg("invalid centroid identity (%d, %d) at row %d", r.GroupID, r.ClusterLocalID, i)
 		}
 		if i > 0 {
-			prev := rows[i-1]
 			if r.GroupID < prev.GroupID || (r.GroupID == prev.GroupID && r.ClusterLocalID <= prev.ClusterLocalID) {
 				return nil, merr.WrapErrServiceInternalMsg("centroids.parquet rows not strictly sorted by (group_id, cluster_local_id) at row %d", i)
 			}
 		}
+		prev = r
 		if r.DisableVersion < 0 || int64(r.DisableVersion) > snapshotVersion {
 			return nil, merr.WrapErrServiceInternalMsg("invalid centroid disable_version %d at row %d", r.DisableVersion, i)
 		}
@@ -472,7 +473,7 @@ func ReadCentroidsAll(ctx context.Context, r parquet.ReaderAtSeeker) (CentroidsM
 }
 
 func extractInt64Column(col *arrow.Column, expected int) ([]int64, error) {
-	if col == nil || int(col.Len()) != expected {
+	if col == nil || col.Len() != expected {
 		return nil, merr.WrapErrDataIntegrityMsg("int64 column len mismatch")
 	}
 	out := make([]int64, 0, expected)
@@ -487,7 +488,7 @@ func extractInt64Column(col *arrow.Column, expected int) ([]int64, error) {
 }
 
 func extractInt32Column(col *arrow.Column, expected int) ([]int32, error) {
-	if col == nil || int(col.Len()) != expected {
+	if col == nil || col.Len() != expected {
 		return nil, merr.WrapErrDataIntegrityMsg("int32 column len mismatch")
 	}
 	out := make([]int32, 0, expected)
@@ -502,7 +503,7 @@ func extractInt32Column(col *arrow.Column, expected int) ([]int32, error) {
 }
 
 func extractFloat64Column(col *arrow.Column, expected int) ([]float64, error) {
-	if col == nil || int(col.Len()) != expected {
+	if col == nil || col.Len() != expected {
 		return nil, merr.WrapErrDataIntegrityMsg("float64 column len mismatch")
 	}
 	out := make([]float64, 0, expected)
@@ -517,7 +518,7 @@ func extractFloat64Column(col *arrow.Column, expected int) ([]float64, error) {
 }
 
 func extractBoolColumn(col *arrow.Column, expected int) ([]bool, error) {
-	if col == nil || int(col.Len()) != expected {
+	if col == nil || col.Len() != expected {
 		return nil, merr.WrapErrDataIntegrityMsg("bool column len mismatch")
 	}
 	out := make([]bool, 0, expected)
@@ -603,7 +604,7 @@ func extractFixedSizeFloat32Array(chunk arrow.Array, dim int) ([]float32, error)
 }
 
 func extractFixedSizeFloat32Column(col *arrow.Column, expectedRows, dim int) ([]float32, error) {
-	if col == nil || expectedRows < 0 || int(col.Len()) != expectedRows || dim <= 0 {
+	if col == nil || expectedRows < 0 || col.Len() != expectedRows || dim <= 0 {
 		return nil, merr.WrapErrDataIntegrityMsg("fixed_size_list<float32> column len mismatch")
 	}
 	if expectedRows > 0 && expectedRows > math.MaxInt/dim {

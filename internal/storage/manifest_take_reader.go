@@ -55,7 +55,8 @@ func NewManifestTakeReader(
 	if err := rwOptions.validate(); err != nil {
 		return nil, err
 	}
-	if rwOptions.pluginContext != nil || hookutil.IsClusterEncryptionEnabled() {
+	_, hasSchemaEz := hookutil.ParseEzIDFromProperties(neededSchema.GetProperties())
+	if rwOptions.pluginContext != nil || hasSchemaEz {
 		return nil, merr.Wrap(merr.ErrServiceUnimplemented, "ManifestTakeReader does not support CMEK")
 	}
 	if rwOptions.storageConfig == nil {

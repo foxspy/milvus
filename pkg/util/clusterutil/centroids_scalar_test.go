@@ -136,11 +136,11 @@ func TestScalarRangesBuildBoolNaNAndFindGroup(t *testing.T) {
 
 	// Scalar snapshot validation including a draining parent group + lineage on child groups.
 	snapMeta := &clusteringpb.ClusterStatsSnapshot{
-		FormatVersion: SnapshotFormatVersion,
-		Scope:         &clusteringpb.ClusterScope{CollectionId: 1, PartitionId: 2, Channel: "ch", FieldId: 101},
+		FormatVersion:  SnapshotFormatVersion,
+		Scope:          &clusteringpb.ClusterScope{CollectionId: 1, PartitionId: 2, Channel: "ch", FieldId: 101},
 		Version:        10,
 		AnalyzeVersion: 1,
-		DataType:      schemapb.DataType_Bool,
+		DataType:       schemapb.DataType_Bool,
 		Groups: []*clusteringpb.GroupState{
 			{
 				GroupId:           799,
@@ -151,14 +151,14 @@ func TestScalarRangesBuildBoolNaNAndFindGroup(t *testing.T) {
 				ScalarRange:       &clusteringpb.ScalarGroupRange{GroupId: 799},
 			},
 			{
-				GroupId:       bGroups[0].GetGroupId(),
-				FromGroupIds:  []int64{799},
-				ScalarRange:   bGroups[0].GetScalarRange(),
+				GroupId:      bGroups[0].GetGroupId(),
+				FromGroupIds: []int64{799},
+				ScalarRange:  bGroups[0].GetScalarRange(),
 			},
 			{
-				GroupId:       bGroups[1].GetGroupId(),
-				FromGroupIds:  []int64{799},
-				ScalarRange:   bGroups[1].GetScalarRange(),
+				GroupId:      bGroups[1].GetGroupId(),
+				FromGroupIds: []int64{799},
+				ScalarRange:  bGroups[1].GetScalarRange(),
 			},
 		},
 		Spec: &clusteringpb.ClusterStatsSnapshot_Scalar{

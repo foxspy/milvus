@@ -73,12 +73,12 @@ type clusterMaintenanceController struct {
 	analyzeScheduler   globalTask.GlobalScheduler
 	triggerShuffle     func(ctx context.Context, collectionID int64) bool
 
-	mu                   sync.Mutex
-	scopes               map[meta.ClusterScopeKey]*scopeMaintenanceState
-	inFlightInitScopes   map[meta.ClusterScopeKey]bool
-	inFlightRefreshes    map[meta.ClusterScopeKey]*clusterRefreshTask
-	pendingPostInitShuf  map[int64]struct{}
-	wakeCh               chan struct{}
+	mu                  sync.Mutex
+	scopes              map[meta.ClusterScopeKey]*scopeMaintenanceState
+	inFlightInitScopes  map[meta.ClusterScopeKey]bool
+	inFlightRefreshes   map[meta.ClusterScopeKey]*clusterRefreshTask
+	pendingPostInitShuf map[int64]struct{}
+	wakeCh              chan struct{}
 }
 
 func newClusterMaintenanceController(

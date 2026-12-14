@@ -63,9 +63,9 @@ class KmeansClusteringInitTest : public ::testing::Test {
                      int64_t dim,
                      const std::vector<float>& values,
                      const std::vector<bool>& valid = {}) {
-        const int64_t rows =
-            valid.empty() ? static_cast<int64_t>(values.size() / dim)
-                          : static_cast<int64_t>(valid.size());
+        const int64_t rows = valid.empty()
+                                 ? static_cast<int64_t>(values.size() / dim)
+                                 : static_cast<int64_t>(valid.size());
         const bool nullable = !valid.empty();
         auto field_data = storage::CreateFieldData(
             DataType::VECTOR_FLOAT, DataType::NONE, nullable, dim, rows);
@@ -77,8 +77,7 @@ class KmeansClusteringInitTest : public ::testing::Test {
             std::vector<float> compact;
             for (int64_t r = 0; r < rows; ++r) {
                 if (valid[r]) {
-                    valid_bitmap[r >> 3] |=
-                        static_cast<uint8_t>(1U << (r & 7));
+                    valid_bitmap[r >> 3] |= static_cast<uint8_t>(1U << (r & 7));
                     compact.insert(compact.end(),
                                    values.begin() + r * dim,
                                    values.begin() + (r + 1) * dim);
@@ -151,7 +150,12 @@ TEST_F(KmeansClusteringInitTest, SingleCGOTrainAndGroupCapConvergence) {
     auto path = WriteFloatBinlog(1001, 101, dim, vecs);
 
     // Request 6 clusters capped to max_normal_groups = 2 in a single C API Analyze call!
-    auto info = MakeBaseInfo(dim, false, "L2", 6, /*max_normal_groups=*/2, /*compaction_max_rows=*/5);
+    auto info = MakeBaseInfo(dim,
+                             false,
+                             "L2",
+                             6,
+                             /*max_normal_groups=*/2,
+                             /*compaction_max_rows=*/5);
     (*info.mutable_num_rows())[1001] = rows;
     (*info.mutable_insert_files())[1001].add_insert_files(path);
 
@@ -159,8 +163,10 @@ TEST_F(KmeansClusteringInitTest, SingleCGOTrainAndGroupCapConvergence) {
     ASSERT_TRUE(info.SerializeToString(&wire));
 
     CAnalyze handle = nullptr;
-    auto st = Analyze(
-        &handle, reinterpret_cast<const uint8_t*>(wire.data()), wire.size(), nullptr);
+    auto st = Analyze(&handle,
+                      reinterpret_cast<const uint8_t*>(wire.data()),
+                      wire.size(),
+                      nullptr);
     ASSERT_EQ(st.error_code, Success) << (st.error_msg ? st.error_msg : "");
     ASSERT_NE(handle, nullptr);
 
@@ -190,40 +196,61 @@ TEST_F(KmeansClusteringInitTest, CosineSkipsZeroNormAndNullAndRejectsNaNOnL2) {
     constexpr int64_t dim = 4;
     // 4 rows: row 0 = NULL, row 1 = COSINE zero-norm, row 2 & 3 = valid non-zero
     std::vector<float> vecs = {
-        0, 0, 0, 0,
-        0, 0, 0, 0,
-        1, 0, 0, 0,
-        0, 1, 0, 0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
     };
     std::vector<bool> valid = {false, true, true, true};
     auto path = WriteFloatBinlog(1002, 101, dim, vecs, valid);
 
-    auto info = MakeBaseInfo(dim, true, "COSINE", /*num_clusters=*/8, /*max_normal_groups=*/4, 10);
+    auto info = MakeBaseInfo(
+        dim, true, "COSINE", /*num_clusters=*/8, /*max_normal_groups=*/4, 10);
     (*info.mutable_num_rows())[1002] = 4;
     (*info.mutable_insert_files())[1002].add_insert_files(path);
 
     std::string wire;
     ASSERT_TRUE(info.SerializeToString(&wire));
     CAnalyze handle = nullptr;
-    auto st = Analyze(
-        &handle, reinterpret_cast<const uint8_t*>(wire.data()), wire.size(), nullptr);
+    auto st = Analyze(&handle,
+                      reinterpret_cast<const uint8_t*>(wire.data()),
+                      wire.size(),
+                      nullptr);
     ASSERT_EQ(st.error_code, Success) << (st.error_msg ? st.error_msg : "");
 
     int64_t got_k = 0, got_dim = 0;
     const float* centroids = nullptr;
     const int32_t* groups = nullptr;
-    ASSERT_EQ(
-        GetAnalyzeClusterInitResult(handle, &got_k, &got_dim, &centroids, &groups)
-            .error_code,
-        Success);
+    ASSERT_EQ(GetAnalyzeClusterInitResult(
+                  handle, &got_k, &got_dim, &centroids, &groups)
+                  .error_code,
+              Success);
     // Only 2 valid non-null non-zero vectors -> K_eff automatically clamped to 2!
     EXPECT_EQ(got_k, 2);
     EXPECT_EQ(DeleteAnalyze(handle).error_code, Success);
 
     // Non-finite coordinate on L2 must be rejected with DataFormatBroken!
     std::vector<float> bad_vecs = {
-        1.0f, std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f,
-        0.0f, 1.0f, 0.0f, 0.0f,
+        1.0f,
+        std::numeric_limits<float>::quiet_NaN(),
+        0.0f,
+        0.0f,
+        0.0f,
+        1.0f,
+        0.0f,
+        0.0f,
     };
     auto bad_path = WriteFloatBinlog(1003, 101, dim, bad_vecs);
     auto l2_info = MakeBaseInfo(dim, false, "L2", 2, 2, 10);
@@ -231,8 +258,10 @@ TEST_F(KmeansClusteringInitTest, CosineSkipsZeroNormAndNullAndRejectsNaNOnL2) {
     (*l2_info.mutable_insert_files())[1003].add_insert_files(bad_path);
     ASSERT_TRUE(l2_info.SerializeToString(&wire));
     CAnalyze bad_handle = nullptr;
-    auto bad_st = Analyze(
-        &bad_handle, reinterpret_cast<const uint8_t*>(wire.data()), wire.size(), nullptr);
+    auto bad_st = Analyze(&bad_handle,
+                          reinterpret_cast<const uint8_t*>(wire.data()),
+                          wire.size(),
+                          nullptr);
     EXPECT_NE(bad_st.error_code, Success);
     if (bad_st.error_msg) {
         free(const_cast<char*>(bad_st.error_msg));
@@ -250,8 +279,12 @@ TEST_F(KmeansClusteringInitTest, IPMetricTrainAndCompactionPlanSucceeds) {
     }
     auto path = WriteFloatBinlog(1010, 101, dim, vecs);
 
-    auto info = MakeBaseInfo(
-        dim, false, "IP", /*num_clusters=*/4, /*max_normal_groups=*/2, /*compaction_max_rows=*/10);
+    auto info = MakeBaseInfo(dim,
+                             false,
+                             "IP",
+                             /*num_clusters=*/4,
+                             /*max_normal_groups=*/2,
+                             /*compaction_max_rows=*/10);
     (*info.mutable_num_rows())[1010] = rows;
     (*info.mutable_insert_files())[1010].add_insert_files(path);
 
@@ -259,8 +292,10 @@ TEST_F(KmeansClusteringInitTest, IPMetricTrainAndCompactionPlanSucceeds) {
     ASSERT_TRUE(info.SerializeToString(&wire));
 
     CAnalyze handle = nullptr;
-    auto st = Analyze(
-        &handle, reinterpret_cast<const uint8_t*>(wire.data()), wire.size(), nullptr);
+    auto st = Analyze(&handle,
+                      reinterpret_cast<const uint8_t*>(wire.data()),
+                      wire.size(),
+                      nullptr);
     ASSERT_EQ(st.error_code, Success) << (st.error_msg ? st.error_msg : "");
     ASSERT_NE(handle, nullptr);
 
@@ -268,10 +303,10 @@ TEST_F(KmeansClusteringInitTest, IPMetricTrainAndCompactionPlanSucceeds) {
     int64_t got_dim = 0;
     const float* centroids = nullptr;
     const int32_t* groups = nullptr;
-    ASSERT_EQ(
-        GetAnalyzeClusterInitResult(handle, &got_k, &got_dim, &centroids, &groups)
-            .error_code,
-        Success);
+    ASSERT_EQ(GetAnalyzeClusterInitResult(
+                  handle, &got_k, &got_dim, &centroids, &groups)
+                  .error_code,
+              Success);
     EXPECT_GE(got_k, 1);
     EXPECT_LE(got_k, 4);
     EXPECT_EQ(got_dim, dim);
@@ -282,7 +317,8 @@ TEST_F(KmeansClusteringInitTest, IPMetricTrainAndCompactionPlanSucceeds) {
     EXPECT_EQ(DeleteAnalyze(handle).error_code, Success);
 }
 
-TEST_F(KmeansClusteringInitTest, NullableDenseVectorsV2AndV3AndMemoryCapSucceed) {
+TEST_F(KmeansClusteringInitTest,
+       NullableDenseVectorsV2AndV3AndMemoryCapSucceed) {
     constexpr int64_t dim = 4;
     constexpr int64_t rows = 20;
     const size_t row_bytes = static_cast<size_t>(dim) * sizeof(float);
@@ -306,10 +342,11 @@ TEST_F(KmeansClusteringInitTest, NullableDenseVectorsV2AndV3AndMemoryCapSucceed)
                     1.0f,
                     0.5f,
                 };
-                ASSERT_TRUE(builder
-                                .Append(reinterpret_cast<const uint8_t*>(v.data()),
-                                        static_cast<int32_t>(row_bytes))
-                                .ok());
+                ASSERT_TRUE(
+                    builder
+                        .Append(reinterpret_cast<const uint8_t*>(v.data()),
+                                static_cast<int32_t>(row_bytes))
+                        .ok());
             }
         }
         auto arr = builder.Finish().ValueOrDie();
@@ -320,18 +357,20 @@ TEST_F(KmeansClusteringInitTest, NullableDenseVectorsV2AndV3AndMemoryCapSucceed)
         auto table = arrow::Table::Make(arrow_schema, {arr});
         auto sink = fs->OpenOutputStream(v2_path).ValueOrDie();
         ASSERT_TRUE(
-            parquet::arrow::WriteTable(
-                *table,
-                arrow::default_memory_pool(),
-                sink,
-                8,
-                parquet::default_writer_properties(),
-                parquet::ArrowWriterProperties::Builder().store_schema()->build())
+            parquet::arrow::WriteTable(*table,
+                                       arrow::default_memory_pool(),
+                                       sink,
+                                       8,
+                                       parquet::default_writer_properties(),
+                                       parquet::ArrowWriterProperties::Builder()
+                                           .store_schema()
+                                           ->build())
                 .ok());
         ASSERT_TRUE(sink->Close().ok());
     }
 
-    auto v2_info = MakeBaseInfo(dim, true, "L2", /*num_clusters=*/3, /*max_normal_groups=*/2, 10);
+    auto v2_info = MakeBaseInfo(
+        dim, true, "L2", /*num_clusters=*/3, /*max_normal_groups=*/2, 10);
     // Also exercise tight dual-buffer + centroid-workspace train_size memory cap (caps sampled rows < 20 while >= 3 valid).
     v2_info.set_train_size(800);
     (*v2_info.mutable_num_rows())[1020] = rows;
@@ -340,24 +379,29 @@ TEST_F(KmeansClusteringInitTest, NullableDenseVectorsV2AndV3AndMemoryCapSucceed)
     std::string wire;
     ASSERT_TRUE(v2_info.SerializeToString(&wire));
     CAnalyze v2_handle = nullptr;
-    auto st = Analyze(
-        &v2_handle, reinterpret_cast<const uint8_t*>(wire.data()), wire.size(), nullptr);
+    auto st = Analyze(&v2_handle,
+                      reinterpret_cast<const uint8_t*>(wire.data()),
+                      wire.size(),
+                      nullptr);
     ASSERT_EQ(st.error_code, Success) << (st.error_msg ? st.error_msg : "");
     int64_t got_k = 0, got_dim = 0;
     const float* centroids = nullptr;
     const int32_t* groups = nullptr;
-    ASSERT_EQ(
-        GetAnalyzeClusterInitResult(v2_handle, &got_k, &got_dim, &centroids, &groups)
-            .error_code,
-        Success);
+    ASSERT_EQ(GetAnalyzeClusterInitResult(
+                  v2_handle, &got_k, &got_dim, &centroids, &groups)
+                  .error_code,
+              Success);
     EXPECT_EQ(got_k, 3);
     EXPECT_EQ(DeleteAnalyze(v2_handle).error_code, Success);
 
     // 2. StorageV3 manifest_paths with Arrow BinaryArray nullable vectors.
     auto schema = std::make_shared<Schema>();
     auto pk_fid = schema->AddDebugField("pk", DataType::INT64);
-    auto vec_fid = schema->AddDebugField(
-        "vec", DataType::VECTOR_FLOAT, dim, knowhere::metric::IP, /*nullable=*/true);
+    auto vec_fid = schema->AddDebugField("vec",
+                                         DataType::VECTOR_FLOAT,
+                                         dim,
+                                         knowhere::metric::IP,
+                                         /*nullable=*/true);
     schema->set_primary_field_id(pk_fid);
     auto loon_schema = schema->ConvertToLoonArrowSchema();
 
@@ -386,24 +430,30 @@ TEST_F(KmeansClusteringInitTest, NullableDenseVectorsV2AndV3AndMemoryCapSucceed)
         {pk_builder.Finish().ValueOrDie(), vec_builder.Finish().ValueOrDie()});
     const std::string v3_base = root_ + "/v3_nullable_init_seg";
     const int64_t ver = milvus::test::WriteRecordBatchesToV3(
-        schema, v3_base, {batch}, milvus::test::GenerateColumnGroupPattern(schema));
-    const std::string manifest_json =
-        "{\"base_path\":\"" + v3_base + "\",\"ver\":" + std::to_string(ver) + "}";
+        schema,
+        v3_base,
+        {batch},
+        milvus::test::GenerateColumnGroupPattern(schema));
+    const std::string manifest_json = "{\"base_path\":\"" + v3_base +
+                                      "\",\"ver\":" + std::to_string(ver) + "}";
 
-    auto v3_info = MakeBaseInfo(dim, true, "IP", /*num_clusters=*/3, /*max_normal_groups=*/2, 10);
+    auto v3_info = MakeBaseInfo(
+        dim, true, "IP", /*num_clusters=*/3, /*max_normal_groups=*/2, 10);
     v3_info.mutable_field_schema()->set_fieldid(vec_fid.get());
     (*v3_info.mutable_num_rows())[1021] = rows;
     (*v3_info.mutable_manifest_paths())[1021] = manifest_json;
 
     ASSERT_TRUE(v3_info.SerializeToString(&wire));
     CAnalyze v3_handle = nullptr;
-    st = Analyze(
-        &v3_handle, reinterpret_cast<const uint8_t*>(wire.data()), wire.size(), nullptr);
+    st = Analyze(&v3_handle,
+                 reinterpret_cast<const uint8_t*>(wire.data()),
+                 wire.size(),
+                 nullptr);
     ASSERT_EQ(st.error_code, Success) << (st.error_msg ? st.error_msg : "");
-    ASSERT_EQ(
-        GetAnalyzeClusterInitResult(v3_handle, &got_k, &got_dim, &centroids, &groups)
-            .error_code,
-        Success);
+    ASSERT_EQ(GetAnalyzeClusterInitResult(
+                  v3_handle, &got_k, &got_dim, &centroids, &groups)
+                  .error_code,
+              Success);
     EXPECT_GE(got_k, 1);
     EXPECT_LE(got_k, 3);
     EXPECT_EQ(DeleteAnalyze(v3_handle).error_code, Success);
@@ -439,8 +489,12 @@ TEST_F(KmeansClusteringInitTest,
 
     // 3. Large uint64_t train_size must not overflow 85% calculation.
     const uint64_t huge_budget = std::numeric_limits<uint64_t>::max() / 2ULL;
-    const auto huge_plan = ComputeAnalyzeMemoryBudget(
-        huge_budget, /*dim=*/128, sizeof(float), /*requested_clusters=*/1024, /*desired_samples=*/100000);
+    const auto huge_plan =
+        ComputeAnalyzeMemoryBudget(huge_budget,
+                                   /*dim=*/128,
+                                   sizeof(float),
+                                   /*requested_clusters=*/1024,
+                                   /*desired_samples=*/100000);
     EXPECT_GT(huge_plan.usable_budget_bytes, huge_budget / 2ULL);
     EXPECT_EQ(huge_plan.max_clusters, 1024);
     EXPECT_EQ(huge_plan.max_samples, 100000);
@@ -448,8 +502,12 @@ TEST_F(KmeansClusteringInitTest,
     // 4. Tight budget reserves 3 * k * dim * sizeof(float) and clamps k when needed so live bytes <= usable_budget_bytes.
     constexpr int64_t dim = 128;
     const uint64_t tight_budget = 512ULL * 1024ULL;
-    const auto tight_plan = ComputeAnalyzeMemoryBudget(
-        tight_budget, dim, sizeof(float), /*requested_clusters=*/500, /*desired_samples=*/50000);
+    const auto tight_plan =
+        ComputeAnalyzeMemoryBudget(tight_budget,
+                                   dim,
+                                   sizeof(float),
+                                   /*requested_clusters=*/500,
+                                   /*desired_samples=*/50000);
     const uint64_t live_row_bytes =
         static_cast<uint64_t>(dim) * (sizeof(float) + sizeof(float)) +
         2ULL * sizeof(uint32_t);
@@ -484,25 +542,31 @@ TEST_F(KmeansClusteringInitTest,
     }
     auto path = WriteFloatBinlog(1030, 101, dim, vecs);
 
-    auto info = MakeBaseInfo(
-        dim, false, "COSINE", /*num_clusters=*/6, /*max_normal_groups=*/4, /*compaction_max_rows=*/3);
+    auto info = MakeBaseInfo(dim,
+                             false,
+                             "COSINE",
+                             /*num_clusters=*/6,
+                             /*max_normal_groups=*/4,
+                             /*compaction_max_rows=*/3);
     (*info.mutable_num_rows())[1030] = 12;
     (*info.mutable_insert_files())[1030].add_insert_files(path);
 
     std::string wire;
     ASSERT_TRUE(info.SerializeToString(&wire));
     CAnalyze handle = nullptr;
-    auto st = Analyze(
-        &handle, reinterpret_cast<const uint8_t*>(wire.data()), wire.size(), nullptr);
+    auto st = Analyze(&handle,
+                      reinterpret_cast<const uint8_t*>(wire.data()),
+                      wire.size(),
+                      nullptr);
     ASSERT_EQ(st.error_code, Success) << (st.error_msg ? st.error_msg : "");
 
     int64_t got_k = 0, got_dim = 0;
     const float* centroids = nullptr;
     const int32_t* groups = nullptr;
-    ASSERT_EQ(
-        GetAnalyzeClusterInitResult(handle, &got_k, &got_dim, &centroids, &groups)
-            .error_code,
-        Success);
+    ASSERT_EQ(GetAnalyzeClusterInitResult(
+                  handle, &got_k, &got_dim, &centroids, &groups)
+                  .error_code,
+              Success);
     EXPECT_EQ(got_k, 2);
     EXPECT_EQ(got_dim, dim);
     for (int64_t k = 0; k < got_k; ++k) {
@@ -512,7 +576,8 @@ TEST_F(KmeansClusteringInitTest,
             const double c = centroids[k * dim + d];
             norm_sq += c * c;
         }
-        EXPECT_GT(norm_sq, 0.5) << "surviving COSINE centroid " << k << " must be non-zero";
+        EXPECT_GT(norm_sq, 0.5)
+            << "surviving COSINE centroid " << k << " must be non-zero";
     }
     EXPECT_EQ(DeleteAnalyze(handle).error_code, Success);
 }

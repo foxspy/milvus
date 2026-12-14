@@ -250,14 +250,14 @@ func TestPruneScalarClusterGroupsVectorNullAndAllScalarTypesAndSwitch(t *testing
 		},
 		Spec: &clusteringpb.ClusterStatsSnapshot_Vector{
 			Vector: &clusteringpb.VectorClusterSpec{
-				MetricType:       "COSINE",
-				Dim:              4,
-				NumCentroids:     8,
-				CentroidsFile:    "c.parquet",
+				MetricType:        "COSINE",
+				Dim:               4,
+				NumCentroids:      8,
+				CentroidsFile:     "c.parquet",
 				CentroidsFileSize: 128,
-				HeadIndexFiles:   []string{"head/data"},
-				HeadIndexVersion: 1,
-				HeadIndexParams:  map[string]string{"index_type": "HNSW"},
+				HeadIndexFiles:    []string{"head/data"},
+				HeadIndexVersion:  1,
+				HeadIndexParams:   map[string]string{"index_type": "HNSW"},
 			},
 		},
 	}
@@ -272,13 +272,13 @@ func TestPruneScalarClusterGroupsVectorNullAndAllScalarTypesAndSwitch(t *testing
 		Expr: &planpb.Expr_NullExpr{NullExpr: &planpb.NullExpr{ColumnInfo: vecCol, Op: planpb.NullExpr_IsNotNull}},
 	})))
 
-	// queryNode.enableSegmentPrune = false hot-disables pruning
-	paramtable.Get().Save(paramtable.Get().QueryNodeCfg.EnableSegmentPrune.Key, "false")
-	defer paramtable.Get().Reset(paramtable.Get().QueryNodeCfg.EnableSegmentPrune.Key)
+	// queryNode.enableClusterIndexPrune = false hot-disables Cluster Index pruning
+	paramtable.Get().Save(paramtable.Get().QueryNodeCfg.EnableClusterIndexPrune.Key, "false")
+	defer paramtable.Get().Reset(paramtable.Get().QueryNodeCfg.EnableClusterIndexPrune.Key)
 	require.Empty(t, PruneScalarClusterGroups(vecSchema, vecSnap, nil, marshalRetrievePlan(t, &planpb.Expr{
 		Expr: &planpb.Expr_NullExpr{NullExpr: &planpb.NullExpr{ColumnInfo: vecCol, Op: planpb.NullExpr_IsNotNull}},
 	})))
-	paramtable.Get().Save(paramtable.Get().QueryNodeCfg.EnableSegmentPrune.Key, "true")
+	paramtable.Get().Save(paramtable.Get().QueryNodeCfg.EnableClusterIndexPrune.Key, "true")
 
 	// Int8 overflow and Float NaN fail open (prune nothing)
 	i8Schema := &schemapb.CollectionSchema{

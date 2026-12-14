@@ -55,7 +55,8 @@ func NewClusteringCompactionPolicy(mt *meta.Meta, compactionTaskMeta *ctask.Comp
 }
 
 func (policy *ClusteringCompactionPolicy) isLegacyDisabled() bool {
-	return policy != nil && policy.Meta != nil && policy.Meta.DataViewManager != nil
+	return policy != nil && policy.Meta != nil && policy.Meta.DataViewManager != nil &&
+		Params.DataCoordCfg.ClusterIndexEnable.GetAsBool()
 }
 
 func isUnsupportedLegacyClusteringDataType(dt schemapb.DataType) bool {

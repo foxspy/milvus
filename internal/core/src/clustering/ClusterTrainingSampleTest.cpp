@@ -44,10 +44,11 @@ TEST(ClusterAnalyzeTest, FrozenTrainingTakesTenPercentAndAtLeastKRows) {
     }
 }
 
-TEST(ClusterAnalyzeTest, ReadTrainingBlocksSupportsNullableBinaryVectorsV2AndV3) {
-    const std::string root =
-        (std::filesystem::temp_directory_path() / "cluster_training_sample_v2v3")
-            .string();
+TEST(ClusterAnalyzeTest,
+     ReadTrainingBlocksSupportsNullableBinaryVectorsV2AndV3) {
+    const std::string root = (std::filesystem::temp_directory_path() /
+                              "cluster_training_sample_v2v3")
+                                 .string();
     std::error_code ec;
     std::filesystem::remove_all(root, ec);
     std::filesystem::create_directories(root);
@@ -64,40 +65,44 @@ TEST(ClusterAnalyzeTest, ReadTrainingBlocksSupportsNullableBinaryVectorsV2AndV3)
     storage::FileManagerContext ctx(field_meta, index_meta, cm, fs);
     ctx.set_loon_ffi_properties(MakeInternalProperties(storage_config));
 
-    auto write_v2_binary_parquet = [&](const std::string& path,
-                                       const std::vector<std::vector<uint8_t>>& payloads,
-                                       const std::vector<bool>& valid) {
-        std::filesystem::create_directories(
-            std::filesystem::path(path).parent_path());
-        arrow::BinaryBuilder builder;
-        for (size_t i = 0; i < valid.size(); ++i) {
-            if (!valid[i]) {
-                ASSERT_TRUE(builder.AppendNull().ok());
-            } else {
-                ASSERT_TRUE(builder
-                                .Append(payloads[i].data(),
-                                        static_cast<int32_t>(payloads[i].size()))
-                                .ok());
+    auto write_v2_binary_parquet =
+        [&](const std::string& path,
+            const std::vector<std::vector<uint8_t>>& payloads,
+            const std::vector<bool>& valid) {
+            std::filesystem::create_directories(
+                std::filesystem::path(path).parent_path());
+            arrow::BinaryBuilder builder;
+            for (size_t i = 0; i < valid.size(); ++i) {
+                if (!valid[i]) {
+                    ASSERT_TRUE(builder.AppendNull().ok());
+                } else {
+                    ASSERT_TRUE(
+                        builder
+                            .Append(payloads[i].data(),
+                                    static_cast<int32_t>(payloads[i].size()))
+                            .ok());
+                }
             }
-        }
-        auto arr = builder.Finish().ValueOrDie();
-        auto meta = arrow::key_value_metadata(
-            {milvus_storage::ARROW_FIELD_ID_KEY}, {std::to_string(field_id)});
-        auto schema =
-            arrow::schema({arrow::field("vec", arrow::binary(), true, meta)});
-        auto table = arrow::Table::Make(schema, {arr});
-        auto sink = fs->OpenOutputStream(path).ValueOrDie();
-        ASSERT_TRUE(
-            parquet::arrow::WriteTable(
-                *table,
-                arrow::default_memory_pool(),
-                sink,
-                4,
-                parquet::default_writer_properties(),
-                parquet::ArrowWriterProperties::Builder().store_schema()->build())
-                .ok());
-        ASSERT_TRUE(sink->Close().ok());
-    };
+            auto arr = builder.Finish().ValueOrDie();
+            auto meta =
+                arrow::key_value_metadata({milvus_storage::ARROW_FIELD_ID_KEY},
+                                          {std::to_string(field_id)});
+            auto schema = arrow::schema(
+                {arrow::field("vec", arrow::binary(), true, meta)});
+            auto table = arrow::Table::Make(schema, {arr});
+            auto sink = fs->OpenOutputStream(path).ValueOrDie();
+            ASSERT_TRUE(parquet::arrow::WriteTable(
+                            *table,
+                            arrow::default_memory_pool(),
+                            sink,
+                            4,
+                            parquet::default_writer_properties(),
+                            parquet::ArrowWriterProperties::Builder()
+                                .store_schema()
+                                ->build())
+                            .ok());
+            ASSERT_TRUE(sink->Close().ok());
+        };
 
     auto make_vec_bytes = [&](float v0, float v1, float v2, float v3) {
         std::vector<float> f = {v0, v1, v2, v3};
@@ -123,24 +128,26 @@ TEST(ClusterAnalyzeTest, ReadTrainingBlocksSupportsNullableBinaryVectorsV2AndV3)
     std::vector<float> out_v2(6 * dim, 0.0f);
     std::mt19937_64 rng_v2(42);
     TrainingSegment seg_v2{2001, 6, {v2_file1, v2_file2}, ""};
-    auto stats_v2 = ReadTrainingBlocks(ctx,
-                                       field_id,
-                                       DataType::VECTOR_FLOAT,
-                                       dim,
-                                       /*nullable=*/true,
-                                       {seg_v2},
-                                       /*sample_rows=*/6,
-                                       rng_v2,
-                                       reinterpret_cast<uint8_t*>(out_v2.data()),
-                                       [] {});
+    auto stats_v2 =
+        ReadTrainingBlocks(ctx,
+                           field_id,
+                           DataType::VECTOR_FLOAT,
+                           dim,
+                           /*nullable=*/true,
+                           {seg_v2},
+                           /*sample_rows=*/6,
+                           rng_v2,
+                           reinterpret_cast<uint8_t*>(out_v2.data()),
+                           [] {});
     EXPECT_EQ(stats_v2.rows_read, 6);
     EXPECT_EQ(stats_v2.valid_rows_sampled, 4);
 
     // 2. Corrupt V2 BinaryArray with wrong byte width on a valid row must fail with DataFormatBroken.
     const std::string bad_v2_file = root + "/insert_log/1/2/2002/0/1";
-    write_v2_binary_parquet(bad_v2_file,
-                            {std::vector<uint8_t>{1, 2, 3}},  // 3 bytes != 16 bytes
-                            {true});
+    write_v2_binary_parquet(
+        bad_v2_file,
+        {std::vector<uint8_t>{1, 2, 3}},  // 3 bytes != 16 bytes
+        {true});
     std::vector<float> out_bad(dim, 0.0f);
     std::mt19937_64 rng_bad(7);
     TrainingSegment seg_bad{2002, 1, {bad_v2_file}, ""};
@@ -155,7 +162,8 @@ TEST(ClusterAnalyzeTest, ReadTrainingBlocksSupportsNullableBinaryVectorsV2AndV3)
                            rng_bad,
                            reinterpret_cast<uint8_t*>(out_bad.data()),
                            [] {});
-        FAIL() << "expected DataFormatBroken on wrong nullable BinaryArray byte width";
+        FAIL() << "expected DataFormatBroken on wrong nullable BinaryArray "
+                  "byte width";
     } catch (const SegcoreError& e) {
         EXPECT_EQ(e.get_error_code(), DataFormatBroken);
     }
@@ -163,8 +171,11 @@ TEST(ClusterAnalyzeTest, ReadTrainingBlocksSupportsNullableBinaryVectorsV2AndV3)
     // 3. V3 Manifest with nullable dense vector (stored as Arrow BinaryArray).
     auto schema = std::make_shared<Schema>();
     auto pk_fid = schema->AddDebugField("pk", DataType::INT64);
-    auto vec_fid = schema->AddDebugField(
-        "vec", DataType::VECTOR_FLOAT, dim, knowhere::metric::L2, /*nullable=*/true);
+    auto vec_fid = schema->AddDebugField("vec",
+                                         DataType::VECTOR_FLOAT,
+                                         dim,
+                                         knowhere::metric::L2,
+                                         /*nullable=*/true);
     schema->set_primary_field_id(pk_fid);
 
     auto loon_schema = schema->ConvertToLoonArrowSchema();
@@ -175,12 +186,12 @@ TEST(ClusterAnalyzeTest, ReadTrainingBlocksSupportsNullableBinaryVectorsV2AndV3)
         if (r % 2 == 0) {
             ASSERT_TRUE(vec_builder.AppendNull().ok());
         } else {
-            auto bytes = make_vec_bytes(
-                static_cast<float>(r), 1.0f, 2.0f, 3.0f);
-            ASSERT_TRUE(vec_builder
-                            .Append(bytes.data(),
-                                    static_cast<int32_t>(bytes.size()))
-                            .ok());
+            auto bytes =
+                make_vec_bytes(static_cast<float>(r), 1.0f, 2.0f, 3.0f);
+            ASSERT_TRUE(
+                vec_builder
+                    .Append(bytes.data(), static_cast<int32_t>(bytes.size()))
+                    .ok());
         }
     }
     auto batch = arrow::RecordBatch::Make(
@@ -189,9 +200,12 @@ TEST(ClusterAnalyzeTest, ReadTrainingBlocksSupportsNullableBinaryVectorsV2AndV3)
         {pk_builder.Finish().ValueOrDie(), vec_builder.Finish().ValueOrDie()});
     const std::string v3_base = root + "/v3_nullable_seg";
     const int64_t ver = milvus::test::WriteRecordBatchesToV3(
-        schema, v3_base, {batch}, milvus::test::GenerateColumnGroupPattern(schema));
-    const std::string manifest_json =
-        "{\"base_path\":\"" + v3_base + "\",\"ver\":" + std::to_string(ver) + "}";
+        schema,
+        v3_base,
+        {batch},
+        milvus::test::GenerateColumnGroupPattern(schema));
+    const std::string manifest_json = "{\"base_path\":\"" + v3_base +
+                                      "\",\"ver\":" + std::to_string(ver) + "}";
 
     storage::FieldDataMeta v3_fmeta{1, 2, 0, vec_fid.get()};
     storage::IndexMeta v3_imeta{0, vec_fid.get(), 11, 1};
@@ -201,16 +215,17 @@ TEST(ClusterAnalyzeTest, ReadTrainingBlocksSupportsNullableBinaryVectorsV2AndV3)
     std::vector<float> out_v3(6 * dim, 0.0f);
     std::mt19937_64 rng_v3(99);
     TrainingSegment seg_v3{2003, 6, {}, manifest_json};
-    auto stats_v3 = ReadTrainingBlocks(v3_ctx,
-                                       vec_fid.get(),
-                                       DataType::VECTOR_FLOAT,
-                                       dim,
-                                       /*nullable=*/true,
-                                       {seg_v3},
-                                       /*sample_rows=*/6,
-                                       rng_v3,
-                                       reinterpret_cast<uint8_t*>(out_v3.data()),
-                                       [] {});
+    auto stats_v3 =
+        ReadTrainingBlocks(v3_ctx,
+                           vec_fid.get(),
+                           DataType::VECTOR_FLOAT,
+                           dim,
+                           /*nullable=*/true,
+                           {seg_v3},
+                           /*sample_rows=*/6,
+                           rng_v3,
+                           reinterpret_cast<uint8_t*>(out_v3.data()),
+                           [] {});
     EXPECT_EQ(stats_v3.rows_read, 6);
     EXPECT_EQ(stats_v3.valid_rows_sampled, 3);
 

@@ -290,7 +290,8 @@ func (m *dataViewManager) WithCollectionClusterReconcileLock(
 	collectionID int64,
 	fn func(syncPersistedSnapshot func(durableView *viewpb.DataViewOfCollection, expected, pub *clusteringpb.ClusterSnapshotRef)),
 ) {
-	noopSync := func(*viewpb.DataViewOfCollection, *clusteringpb.ClusterSnapshotRef, *clusteringpb.ClusterSnapshotRef) {}
+	noopSync := func(*viewpb.DataViewOfCollection, *clusteringpb.ClusterSnapshotRef, *clusteringpb.ClusterSnapshotRef) {
+	}
 	if collectionID <= 0 || m.getState(collectionID) == nil {
 		fn(noopSync)
 		return

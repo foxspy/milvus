@@ -39,10 +39,10 @@ type evalClusterGroup struct {
 	scalarRange    *clusteringpb.ScalarGroupRange
 }
 
-func isSegmentPruneEnabled() bool {
+func isClusterIndexPruneEnabled() bool {
 	if p := paramtable.GetIfInitialized(); p != nil {
-		if p.QueryNodeCfg.EnableSegmentPrune.GetValue() != "" {
-			return p.QueryNodeCfg.EnableSegmentPrune.GetAsBool()
+		if p.QueryNodeCfg.EnableClusterIndexPrune.GetValue() != "" {
+			return p.QueryNodeCfg.EnableClusterIndexPrune.GetAsBool()
 		}
 	}
 	return true
@@ -121,7 +121,7 @@ func PruneScalarClusterGroups(
 	search *internalpb.SearchRequest,
 	retrieve *internalpb.RetrieveRequest,
 ) map[int64]bool {
-	if !isSegmentPruneEnabled() || schema == nil || snapshot == nil {
+	if !isClusterIndexPruneEnabled() || schema == nil || snapshot == nil {
 		return nil
 	}
 	isScalar := clusterutil.IsScalarSnapshot(snapshot)
@@ -476,7 +476,7 @@ func evalClusterGroupExpr(
 		}
 		if c, err := clusterutil.CompareValueFields(dtype, lower, upper); err != nil {
 			return allTrueMask(n)
-		} else if c > 0 || (c == 0 && !(bre.GetLowerInclusive() && bre.GetUpperInclusive())) {
+		} else if c > 0 || (c == 0 && (!bre.GetLowerInclusive() || !bre.GetUpperInclusive())) {
 			return make([]bool, n) // empty query range
 		}
 		out := make([]bool, n)
@@ -489,14 +489,14 @@ func evalClusterGroupExpr(
 			keep := true
 			if ub := r.GetUpperBound(); ub != nil && ub.GetData() != nil {
 				c, err := clusterutil.CompareValueFields(dtype, lower, ub)
-				if err == nil && (c > 0 || (c == 0 && !(bre.GetLowerInclusive() && r.GetIncludeUpper()))) {
+				if err == nil && (c > 0 || (c == 0 && (!bre.GetLowerInclusive() || !r.GetIncludeUpper()))) {
 					keep = false
 				}
 			}
 			if keep {
 				if lb := r.GetLowerBound(); lb != nil && lb.GetData() != nil {
 					c, err := clusterutil.CompareValueFields(dtype, lb, upper)
-					if err == nil && (c > 0 || (c == 0 && !(r.GetIncludeLower() && bre.GetUpperInclusive()))) {
+					if err == nil && (c > 0 || (c == 0 && (!r.GetIncludeLower() || !bre.GetUpperInclusive()))) {
 						keep = false
 					}
 				}

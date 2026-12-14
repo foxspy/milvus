@@ -2321,7 +2321,9 @@ func (s *Server) NotifyDropPartition(ctx context.Context, channel string, collec
 	if err := s.meta.DropSegmentsOfPartition(ctx, partitionIDs); err != nil {
 		return err
 	}
-	if aborter, ok := s.compactionTriggerManager.(interface{ AbortClusterPartitionTasks(context.Context, int64, ...int64) }); ok {
+	if aborter, ok := s.compactionTriggerManager.(interface {
+		AbortClusterPartitionTasks(context.Context, int64, ...int64)
+	}); ok {
 		aborter.AbortClusterPartitionTasks(ctx, collectionID, partitionIDs...)
 	}
 	s.meta.ClearClusterPartitionsState(collectionID, partitionIDs...)

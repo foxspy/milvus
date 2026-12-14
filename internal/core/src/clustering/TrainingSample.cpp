@@ -171,9 +171,7 @@ FindVectorLeaf(parquet::arrow::FileReader& reader,
 }  // namespace
 
 int64_t
-TrainingSampleRows(int64_t rows,
-                   int64_t clusters,
-                   double sample_ratio) {
+TrainingSampleRows(int64_t rows, int64_t clusters, double sample_ratio) {
     if (clusters <= 0 || rows < clusters) {
         ThrowInfo(DataFormatBroken,
                   "frozen Analyze input has fewer rows than keys");
@@ -181,24 +179,23 @@ TrainingSampleRows(int64_t rows,
     if (!(sample_ratio > 0.0 && sample_ratio <= 1.0)) {
         sample_ratio = 0.10;
     }
-    int64_t ratio_rows =
-        static_cast<int64_t>(std::ceil(static_cast<double>(rows) * sample_ratio));
+    int64_t ratio_rows = static_cast<int64_t>(
+        std::ceil(static_cast<double>(rows) * sample_ratio));
     return std::min(rows, std::max(clusters, ratio_rows));
 }
 
 TrainingReadStats
-ReadTrainingBlocks(
-    const storage::FileManagerContext& context,
-    int64_t field_id,
-    DataType data_type,
-    int dim,
-    bool nullable,
-    const std::vector<TrainingSegment>& segments,
-    int64_t sample_rows,
-    std::mt19937_64& random,
-    uint8_t* destination,
-    const std::function<void()>& check_canceled,
-    const BinlogVisitor& visit_binlog) {
+ReadTrainingBlocks(const storage::FileManagerContext& context,
+                   int64_t field_id,
+                   DataType data_type,
+                   int dim,
+                   bool nullable,
+                   const std::vector<TrainingSegment>& segments,
+                   int64_t sample_rows,
+                   std::mt19937_64& random,
+                   uint8_t* destination,
+                   const std::function<void()>& check_canceled,
+                   const BinlogVisitor& visit_binlog) {
     const int64_t row_bytes = GetDataTypeSize(data_type, dim);
     if (row_bytes <= 0 || dim <= 0)
         ThrowInfo(DataFormatBroken, "invalid Analyze sample vector width");
@@ -370,100 +367,100 @@ ReadTrainingBlocks(
                          block.start + slice.offset + tail);
             seen = end;
         };
-        auto consume_batch =
-            [&](const std::shared_ptr<arrow::RecordBatch>& batch) {
-                if (!batch || batch->num_columns() != 1) {
-                    ThrowInfo(DataFormatBroken,
-                              "Invalid projected Analyze vector column");
-                }
-                const auto& col = batch->column(0);
-                if (!col || (!nullable && col->null_count() != 0)) {
-                    ThrowInfo(DataFormatBroken,
-                              "Invalid projected Analyze vector column");
-                }
-                if (col->type_id() == arrow::Type::FIXED_SIZE_BINARY) {
-                    if (col->type()->byte_width() != row_bytes) {
-                        ThrowInfo(DataFormatBroken,
-                                  "Invalid projected Analyze vector column");
-                    }
-                    const auto& values =
-                        static_cast<const arrow::FixedSizeBinaryArray&>(*col);
-                    const bool has_nulls = values.null_count() > 0;
-                    const uint8_t* base = values.raw_values();
-                    consume(values.length(), [&](int64_t r) -> const uint8_t* {
-                        if (has_nulls && values.IsNull(r)) {
-                            return nullptr;
-                        }
-                        return base + r * row_bytes;
-                    });
-                    return;
-                }
-                if (nullable && col->type_id() == arrow::Type::BINARY) {
-                    const auto& values =
-                        static_cast<const arrow::BinaryArray&>(*col);
-                    const bool has_nulls = values.null_count() > 0;
-                    for (int64_t i = 0; i < values.length(); ++i) {
-                        if (has_nulls && values.IsNull(i)) {
-                            continue;
-                        }
-                        if (static_cast<int64_t>(values.value_length(i)) !=
-                            row_bytes) {
-                            ThrowInfo(
-                                DataFormatBroken,
-                                "Invalid projected Analyze nullable vector byte width {}, expected {}",
-                                values.value_length(i),
-                                row_bytes);
-                        }
-                    }
-                    consume(values.length(), [&](int64_t r) -> const uint8_t* {
-                        if (has_nulls && values.IsNull(r)) {
-                            return nullptr;
-                        }
-                        const auto view = values.GetView(r);
-                        if (view.data() == nullptr ||
-                            static_cast<int64_t>(view.size()) != row_bytes) {
-                            ThrowInfo(
-                                DataFormatBroken,
-                                "Invalid projected Analyze nullable vector row");
-                        }
-                        return reinterpret_cast<const uint8_t*>(view.data());
-                    });
-                    return;
-                }
-                if (nullable && col->type_id() == arrow::Type::LARGE_BINARY) {
-                    const auto& values =
-                        static_cast<const arrow::LargeBinaryArray&>(*col);
-                    const bool has_nulls = values.null_count() > 0;
-                    for (int64_t i = 0; i < values.length(); ++i) {
-                        if (has_nulls && values.IsNull(i)) {
-                            continue;
-                        }
-                        if (values.value_length(i) != row_bytes) {
-                            ThrowInfo(
-                                DataFormatBroken,
-                                "Invalid projected Analyze nullable vector byte width {}, expected {}",
-                                values.value_length(i),
-                                row_bytes);
-                        }
-                    }
-                    consume(values.length(), [&](int64_t r) -> const uint8_t* {
-                        if (has_nulls && values.IsNull(r)) {
-                            return nullptr;
-                        }
-                        const auto view = values.GetView(r);
-                        if (view.data() == nullptr ||
-                            static_cast<int64_t>(view.size()) != row_bytes) {
-                            ThrowInfo(
-                                DataFormatBroken,
-                                "Invalid projected Analyze nullable vector row");
-                        }
-                        return reinterpret_cast<const uint8_t*>(view.data());
-                    });
-                    return;
-                }
+        auto consume_batch = [&](const std::shared_ptr<arrow::RecordBatch>&
+                                     batch) {
+            if (!batch || batch->num_columns() != 1) {
                 ThrowInfo(DataFormatBroken,
                           "Invalid projected Analyze vector column");
-            };
+            }
+            const auto& col = batch->column(0);
+            if (!col || (!nullable && col->null_count() != 0)) {
+                ThrowInfo(DataFormatBroken,
+                          "Invalid projected Analyze vector column");
+            }
+            if (col->type_id() == arrow::Type::FIXED_SIZE_BINARY) {
+                if (col->type()->byte_width() != row_bytes) {
+                    ThrowInfo(DataFormatBroken,
+                              "Invalid projected Analyze vector column");
+                }
+                const auto& values =
+                    static_cast<const arrow::FixedSizeBinaryArray&>(*col);
+                const bool has_nulls = values.null_count() > 0;
+                const uint8_t* base = values.raw_values();
+                consume(values.length(), [&](int64_t r) -> const uint8_t* {
+                    if (has_nulls && values.IsNull(r)) {
+                        return nullptr;
+                    }
+                    return base + r * row_bytes;
+                });
+                return;
+            }
+            if (nullable && col->type_id() == arrow::Type::BINARY) {
+                const auto& values =
+                    static_cast<const arrow::BinaryArray&>(*col);
+                const bool has_nulls = values.null_count() > 0;
+                for (int64_t i = 0; i < values.length(); ++i) {
+                    if (has_nulls && values.IsNull(i)) {
+                        continue;
+                    }
+                    if (static_cast<int64_t>(values.value_length(i)) !=
+                        row_bytes) {
+                        ThrowInfo(DataFormatBroken,
+                                  "Invalid projected Analyze nullable vector "
+                                  "byte width {}, expected {}",
+                                  values.value_length(i),
+                                  row_bytes);
+                    }
+                }
+                consume(values.length(), [&](int64_t r) -> const uint8_t* {
+                    if (has_nulls && values.IsNull(r)) {
+                        return nullptr;
+                    }
+                    const auto view = values.GetView(r);
+                    if (view.data() == nullptr ||
+                        static_cast<int64_t>(view.size()) != row_bytes) {
+                        ThrowInfo(
+                            DataFormatBroken,
+                            "Invalid projected Analyze nullable vector row");
+                    }
+                    return reinterpret_cast<const uint8_t*>(view.data());
+                });
+                return;
+            }
+            if (nullable && col->type_id() == arrow::Type::LARGE_BINARY) {
+                const auto& values =
+                    static_cast<const arrow::LargeBinaryArray&>(*col);
+                const bool has_nulls = values.null_count() > 0;
+                for (int64_t i = 0; i < values.length(); ++i) {
+                    if (has_nulls && values.IsNull(i)) {
+                        continue;
+                    }
+                    if (values.value_length(i) != row_bytes) {
+                        ThrowInfo(DataFormatBroken,
+                                  "Invalid projected Analyze nullable vector "
+                                  "byte width {}, expected {}",
+                                  values.value_length(i),
+                                  row_bytes);
+                    }
+                }
+                consume(values.length(), [&](int64_t r) -> const uint8_t* {
+                    if (has_nulls && values.IsNull(r)) {
+                        return nullptr;
+                    }
+                    const auto view = values.GetView(r);
+                    if (view.data() == nullptr ||
+                        static_cast<int64_t>(view.size()) != row_bytes) {
+                        ThrowInfo(
+                            DataFormatBroken,
+                            "Invalid projected Analyze nullable vector row");
+                    }
+                    return reinterpret_cast<const uint8_t*>(view.data());
+                });
+                return;
+            }
+            ThrowInfo(DataFormatBroken,
+                      "Invalid projected Analyze vector column");
+        };
         if (current_segment != block.segment) {
             packed.reset();
             chunks.reset();

@@ -35,6 +35,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	globaltask "github.com/milvus-io/milvus/internal/datacoord/task"
+	"github.com/milvus-io/milvus/internal/datacoord/taskresource"
 	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/metastore"
 	datacoordkv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
@@ -61,16 +62,18 @@ type captureGlobalScheduler struct {
 	aborted []int64
 }
 
-func (s *captureGlobalScheduler) Start()                   {}
-func (s *captureGlobalScheduler) Stop()                    {}
+func (s *captureGlobalScheduler) Start() {}
+func (s *captureGlobalScheduler) Stop()  {}
 func (s *captureGlobalScheduler) Finalize(_ int64, f func()) {
 	if f != nil {
 		f()
 	}
 }
+
 func (s *captureGlobalScheduler) Enqueue(t globaltask.Task) {
 	s.tasks = append(s.tasks, t)
 }
+
 func (s *captureGlobalScheduler) AbortAndRemoveTask(taskID int64) {
 	s.aborted = append(s.aborted, taskID)
 }
@@ -1030,4 +1033,15 @@ func TestClusterRefreshL2ConvergenceGateAnd512FileEscapeValve(t *testing.T) {
 	pt.Save(pt.DataCoordCfg.ClusterIndexMaxPendingDeltaFiles.Key, "1")
 	ctrl.runOnce(ctx, maintenancePatrol)
 	require.Len(t, sched.tasks, 1, "delta_file_cap escape valve must bypass L2 convergence gate")
+}
+
+func TestClusterStatsRefreshTaskResourceReservesCentroidWorkspace(t *testing.T) {
+	paramtable.Init()
+	resBase := taskresource.ClusterStatsRefresh(1<<30, 0, 0)
+	require.GreaterOrEqual(t, resBase.Memory, int64(1<<30))
+
+	// 100,000 centroids * 1,536 dim: FP32 centroids (614 MB) + FP64 accumulator (1.23 GB) + HeadIndex/flat copy (653 MB)
+	// plus 1 GiB segment transient working set -> must reserve > 3 GiB.
+	resLarge := taskresource.ClusterStatsRefresh(1<<30, 100000, 1536)
+	require.Greater(t, resLarge.Memory, int64(3*(1<<30)))
 }

@@ -259,10 +259,11 @@ func newSelectedRecord(base storage.Record, schema *schemapb.CollectionSchema, p
 			}
 		}
 	}
-	return &selectedRecord{clusterData: data,
-		base:      base,
-		selection: selection,
-		columns:   columns,
+	return &selectedRecord{
+		clusterData: data,
+		base:        base,
+		selection:   selection,
+		columns:     columns,
 	}, nil
 }
 

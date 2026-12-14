@@ -99,8 +99,7 @@ class ClusterQueryBatch {
     }
 
     void
-    Scatter(SearchResult& result,
-            const std::string& metric_type = "L2") const {
+    Scatter(SearchResult& result, const std::string& metric_type = "L2") const {
         if (AllActive()) {
             return;
         }

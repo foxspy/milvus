@@ -547,3 +547,43 @@ func TestRoute30kSegmentsTimes64NqCountsOnlyClusterListIDsAgainstMaxHintEntries(
 	require.Len(t, hints, totalSegments)
 	require.Equal(t, maxHintEntries-(hitSegments*nq*2), budget)
 }
+
+func TestRouteExceedingMaxHintSlotsFailsOpenBeforeHeadSearch(t *testing.T) {
+	const (
+		totalSegments = 1000
+		nq            = 16384
+	)
+	topo, err := clusterutil.NewVectorTopology([]int64{10, 20}, []int32{1, 1}, nil)
+	require.NoError(t, err)
+	snap := buildVectorTestSnapshot("L2", 2, []*clusteringpb.GroupState{
+		{GroupId: 10, TotalCentroids: 1},
+		{GroupId: 20, TotalCentroids: 1},
+	})
+	visible := make([]Segment, totalSegments)
+	for i := range visible {
+		visible[i] = Segment{ID: int64(i + 1), Partition: 2, Group: 10, Rows: 100}
+	}
+	called := false
+	head := &fakeMaskedHead{
+		fn: func(gotNQ, topk int64, _ []byte, _ int) ([]int64, []float32, error) {
+			called = true
+			return make([]int64, gotNQ*topk), make([]float32, gotNQ*topk), nil
+		},
+	}
+	binding := &Binding{
+		Snapshot:        snap,
+		Topology:        topo,
+		Head:            head,
+		ViewMCCC:        map[int64]map[int32]int64{10: {1: 1000}, 20: {1: 1000}},
+		NonZeroClusters: 2,
+	}
+	vecs := make([][]byte, nq)
+	unit := encodeFP32Vec(1, 0)
+	for i := range vecs {
+		vecs[i] = unit
+	}
+	req := buildTestSearchRequest(t, "L2", `{"nprobe": 2}`, 10, vecs...)
+	// 16,384 * 1,000 = 16,384,000 > maxHintSlots (2,097,152): must fail open before allocating hint slots or probing HeadIndex.
+	require.Nil(t, Route(context.Background(), []*Binding{binding}, req, visible))
+	require.False(t, called)
+}

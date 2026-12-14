@@ -183,7 +183,7 @@ func (w *clusterStatsWriter) finish() error {
 	if err := w.flushSingleMCLV(); err != nil {
 		return err
 	}
-	rows := w.BinlogRecordWriter.GetRowNum()
+	rows := w.GetRowNum()
 	if err := clusterutil.ValidateVectorClusterLogs(w.fieldID, []*datapb.FieldBinlog{{FieldID: w.fieldID, Binlogs: w.binlogs}}, rows); err != nil {
 		return err
 	}

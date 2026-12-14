@@ -20,7 +20,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
@@ -40,6 +39,7 @@ import (
 	"github.com/apache/arrow/go/v17/parquet/compress"
 	"github.com/apache/arrow/go/v17/parquet/file"
 	"github.com/apache/arrow/go/v17/parquet/pqarrow"
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
@@ -330,7 +330,7 @@ func TestStreamDeltaParquetCancellationErrorPropagationAndBoundedReader(t *testi
 		paths = append(paths, p)
 	}
 
-	// 1. Pre-cancelled context must return context.Canceled immediately with 0 readFile calls (NEVER nil).
+	// 1. Pre-canceled context must return context.Canceled immediately with 0 readFile calls (NEVER nil).
 	preCtx, preCancel := context.WithCancel(context.Background())
 	preCancel()
 	var readCalls atomic.Int32
@@ -389,7 +389,7 @@ func TestStreamDeltaParquetCancellationErrorPropagationAndBoundedReader(t *testi
 			if p == paths[3] {
 				return nil, sentinelErr
 			}
-			// Slot 0..2 block until workCtx is cancelled by slot 3's failure, then return rCtx.Err() (context.Canceled).
+			// Slot 0..2 block until workCtx is canceled by slot 3's failure, then return rCtx.Err() (context.Canceled).
 			select {
 			case <-time.After(40 * time.Millisecond):
 				return files[p], nil
@@ -605,8 +605,8 @@ func TestDeltaUnitDirectionMCLVHistogramAndPageCRCs(t *testing.T) {
 	require.ErrorIs(t, err, merr.ErrDataIntegrity)
 
 	// Cross-verify wire-level PageHeader.crc interoperability against Arrow C++ (PyArrow page_checksum_verification=True) when available.
-	if py, lookErr := exec.LookPath("python3"); lookErr == nil {
-		if probe := exec.Command(py, "-c", "import pyarrow.parquet"); probe.Run() == nil {
+	if _, lookErr := exec.LookPath("python3"); lookErr == nil {
+		if probe := exec.Command("python3", "-c", "import pyarrow.parquet"); probe.Run() == nil {
 			tmpDir := t.TempDir()
 			deltaPath := filepath.Join(tmpDir, "valid_delta.parquet")
 			badDeltaPath := filepath.Join(tmpDir, "bad_delta.parquet")
@@ -628,7 +628,7 @@ except Exception as e:
 else:
     raise AssertionError("expected PyArrow CRC verification failure on corrupted delta")
 `
-			out, pyErr := exec.Command(py, "-c", script, deltaPath, badDeltaPath, mclvPath).CombinedOutput()
+			out, pyErr := exec.Command("python3", "-c", script, deltaPath, badDeltaPath, mclvPath).CombinedOutput() //nolint:gosec // test-only pyarrow CRC interop check on t.TempDir paths
 			require.NoError(t, pyErr, "PyArrow page_checksum_verification failed: %s", string(out))
 		}
 	}

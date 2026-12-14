@@ -394,7 +394,7 @@ func (gc *GarbageCollector) RecycleClusterArtifacts(ctx context.Context, signal 
 		return ctx.Err() == nil
 	})
 	if walkErr != nil || ctx.Err() != nil {
-		mlog.Warn(ctx, "aborting cluster artifact sweep: prefix walk failed or cancelled",
+		mlog.Warn(ctx, "aborting cluster artifact sweep: prefix walk failed or canceled",
 			mlog.String("prefix", snapshotPrefix), mlog.Err(walkErr))
 		return
 	}
@@ -615,7 +615,7 @@ func (gc *GarbageCollector) recycleOrphanClusterDeltas(ctx context.Context, sign
 		return ctx.Err() == nil
 	})
 	if walkErr != nil || ctx.Err() != nil {
-		mlog.Warn(ctx, "aborting cluster_delta orphan sweep: prefix walk failed or cancelled",
+		mlog.Warn(ctx, "aborting cluster_delta orphan sweep: prefix walk failed or canceled",
 			mlog.String("prefix", deltaPrefix), mlog.Err(walkErr))
 		return
 	}

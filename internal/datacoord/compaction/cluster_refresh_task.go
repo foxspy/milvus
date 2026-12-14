@@ -18,15 +18,17 @@ package compaction
 
 import (
 	"context"
-	"errors"
 	"maps"
 	"math"
 	"slices"
+	"strconv"
 	"sync"
 	"time"
 
+	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/datacoord/analyze"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
@@ -81,11 +83,11 @@ type clusterRefreshTask struct {
 	lease       dataview.DataViewRef
 	releaseOnce sync.Once
 
-	mt             *meta.Meta
-	times          *taskcommon.Times
-	resource       taskresource.Cache
-	onTerminal     clusterRefreshTerminalCallback
-	terminalOnce   sync.Once
+	mt           *meta.Meta
+	times        *taskcommon.Times
+	resource     taskresource.Cache
+	onTerminal   clusterRefreshTerminalCallback
+	terminalOnce sync.Once
 }
 
 func newClusterRefreshTask(
@@ -195,14 +197,69 @@ func (t *clusterRefreshTask) GetTaskSlot() int64 {
 
 func (t *clusterRefreshTask) GetTaskResource() taskcommon.Resource {
 	return t.resource.Get(func() (taskcommon.Resource, bool) {
-		var segBytes int64
+		var (
+			segBytes     int64
+			numCentroids int64
+			dim          int64
+		)
+		cacheable := true
+		expected, _ := t.snapshotRefs()
 		if t.mt != nil {
 			coll := t.mt.GetCollection(t.scope.GetCollectionId())
 			if coll != nil {
 				segBytes = analyze.ResolveExpectedSegmentSize(t.mt, coll.ID, coll.Schema)
+				for _, f := range coll.Schema.GetFields() {
+					if f.GetFieldID() == t.scope.GetFieldId() {
+						for _, kv := range f.GetTypeParams() {
+							if kv.GetKey() == common.DimKey {
+								if parsed, err := strconv.ParseInt(kv.GetValue(), 10, 64); err == nil && parsed > 0 {
+									dim = parsed
+								}
+							}
+						}
+						break
+					}
+				}
+			}
+			if expected != nil && expected.GetPath() != "" {
+				loadCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				snap, err := t.mt.LoadClusterStatsSnapshot(loadCtx, expected.GetPath(), expected)
+				cancel()
+				if err == nil && snap != nil {
+					if vec := snap.Metadata().GetVector(); vec != nil {
+						if vec.GetDim() > 0 {
+							dim = vec.GetDim()
+						}
+						numCentroids = int64(vec.GetNumCentroids())
+					}
+					if numCentroids <= 0 {
+						if topo := snap.Topology(); topo != nil {
+							numCentroids = int64(len(topo.ClusterIDs))
+						}
+					}
+				} else if t.mt.ChunkManager != nil {
+					// Transient snapshot read failure: fall back to live-row upper bound for this poll without caching.
+					cacheable = false
+					if dim > 0 {
+						segs := t.mt.SelectSegments(context.Background(), meta.WithCollection(t.scope.GetCollectionId()), meta.SegmentFilterFunc(func(s *meta.SegmentInfo) bool {
+							return s != nil && s.GetPartitionID() == t.scope.GetPartitionId() &&
+								s.GetInsertChannel() == t.scope.GetChannel() && s.GetNumOfRows() > 0 &&
+								s.GetState() != commonpb.SegmentState_Dropped
+						}))
+						var scopeRows int64
+						for _, s := range segs {
+							scopeRows += s.GetNumOfRows()
+						}
+						minC := max(int64(1), Params.DataCoordCfg.ClusterIndexVectorMinCentroids.GetAsInt64())
+						maxC := max(minC, Params.DataCoordCfg.ClusterIndexVectorMaxCentroids.GetAsInt64())
+						exp := Params.DataCoordCfg.ClusterIndexVectorCentroidGrowthExponent.GetAsFloat()
+						est := int64(math.Ceil(float64(minC) * math.Pow(max(1.0, float64(scopeRows)/1_000_000.0), exp)))
+						numCentroids = min(maxC, max(minC, est))
+					}
+				}
 			}
 		}
-		return taskresource.ClusterStatsRefresh(segBytes), true
+		return taskresource.ClusterStatsRefresh(segBytes, numCentroids, dim), cacheable
 	})
 }
 

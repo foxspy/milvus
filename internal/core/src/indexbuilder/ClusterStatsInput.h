@@ -91,31 +91,36 @@ DecodeBase64Strict(const std::string& b64) {
         const int v0 = Base64Sextet(static_cast<unsigned char>(b64[i]));
         const int v1 = Base64Sextet(static_cast<unsigned char>(b64[i + 1]));
         if (v0 < 0 || v1 < 0) {
-            ThrowInfo(DataFormatBroken, "invalid base64 character in MCLV summary");
+            ThrowInfo(DataFormatBroken,
+                      "invalid base64 character in MCLV summary");
         }
         out.push_back(static_cast<uint8_t>((v0 << 2) | (v1 >> 4)));
 
         if (b64[i + 2] == '=') {
             if (!last_block || b64[i + 3] != '=' || (v1 & 0x0F) != 0) {
-                ThrowInfo(DataFormatBroken, "invalid base64 padding in MCLV summary");
+                ThrowInfo(DataFormatBroken,
+                          "invalid base64 padding in MCLV summary");
             }
             continue;
         }
         const int v2 = Base64Sextet(static_cast<unsigned char>(b64[i + 2]));
         if (v2 < 0) {
-            ThrowInfo(DataFormatBroken, "invalid base64 character in MCLV summary");
+            ThrowInfo(DataFormatBroken,
+                      "invalid base64 character in MCLV summary");
         }
         out.push_back(static_cast<uint8_t>(((v1 & 0x0F) << 4) | (v2 >> 2)));
 
         if (b64[i + 3] == '=') {
             if (!last_block || (v2 & 0x03) != 0) {
-                ThrowInfo(DataFormatBroken, "invalid base64 padding in MCLV summary");
+                ThrowInfo(DataFormatBroken,
+                          "invalid base64 padding in MCLV summary");
             }
             continue;
         }
         const int v3 = Base64Sextet(static_cast<unsigned char>(b64[i + 3]));
         if (v3 < 0) {
-            ThrowInfo(DataFormatBroken, "invalid base64 character in MCLV summary");
+            ThrowInfo(DataFormatBroken,
+                      "invalid base64 character in MCLV summary");
         }
         out.push_back(static_cast<uint8_t>(((v2 & 0x03) << 6) | v3));
     }
@@ -125,7 +130,9 @@ DecodeBase64Strict(const std::string& b64) {
 inline std::vector<std::pair<int32_t, int32_t>>
 DecodeMCLVSummaryBase64(const std::string& b64, int64_t expected_rows) {
     if (expected_rows <= 0) {
-        ThrowInfo(DataFormatBroken, "invalid expected MCLV row count {}", expected_rows);
+        ThrowInfo(DataFormatBroken,
+                  "invalid expected MCLV row count {}",
+                  expected_rows);
     }
     const auto raw = DecodeBase64Strict(b64);
     constexpr size_t kStride = 8;
@@ -200,19 +207,24 @@ AppendClusterStats(std::span<const uint8_t> bytes,
     auto input = std::make_shared<arrow::io::BufferReader>(buffer);
 
     try {
-        auto pq_reader = parquet::ParquetFileReader::Open(input);
+        parquet::ReaderProperties reader_props =
+            parquet::default_reader_properties();
+        reader_props.set_page_checksum_verification(true);
+        auto pq_reader = parquet::ParquetFileReader::Open(input, reader_props);
         auto meta = pq_reader->metadata();
         if (!meta || meta->num_columns() != 1 ||
             meta->num_rows() != static_cast<int64_t>(expected_rows)) {
-            ThrowInfo(DataFormatBroken,
-                      "MCLV Parquet shape mismatch (cols={}, rows={}, expected={})",
-                      meta ? meta->num_columns() : -1,
-                      meta ? meta->num_rows() : -1,
-                      expected_rows);
+            ThrowInfo(
+                DataFormatBroken,
+                "MCLV Parquet shape mismatch (cols={}, rows={}, expected={})",
+                meta ? meta->num_columns() : -1,
+                meta ? meta->num_rows() : -1,
+                expected_rows);
         }
         const auto kv = meta->key_value_metadata();
         if (!kv) {
-            ThrowInfo(DataFormatBroken, "missing MCLV Parquet footer key_value_metadata");
+            ThrowInfo(DataFormatBroken,
+                      "missing MCLV Parquet footer key_value_metadata");
         }
         std::unordered_map<std::string, std::string> kv_map;
         for (int64_t i = 0; i < kv->size(); ++i) {
@@ -227,14 +239,15 @@ AppendClusterStats(std::span<const uint8_t> bytes,
             kv_map["cluster.mclv.num_rows"], "num_rows");
         if (footer_rows != static_cast<int64_t>(expected_rows) ||
             kv_map["cluster.mclv.summary"].empty()) {
-            ThrowInfo(DataFormatBroken, "invalid MCLV footer metadata invariants");
+            ThrowInfo(DataFormatBroken,
+                      "invalid MCLV footer metadata invariants");
         }
         if (expected_group_id > 0 && group_id != expected_group_id) {
-            ThrowInfo(
-                DataFormatBroken,
-                "MCLV footer group_id {} does not match segment cluster_group_id {}",
-                group_id,
-                expected_group_id);
+            ThrowInfo(DataFormatBroken,
+                      "MCLV footer group_id {} does not match segment "
+                      "cluster_group_id {}",
+                      group_id,
+                      expected_group_id);
         }
         const auto summary_entries = detail::DecodeMCLVSummaryBase64(
             kv_map["cluster.mclv.summary"], footer_rows);
@@ -266,17 +279,19 @@ AppendClusterStats(std::span<const uint8_t> bytes,
         for (const auto& chunk : chunked->chunks()) {
             const auto& arr = static_cast<const arrow::Int32Array&>(*chunk);
             if (arr.null_count() != 0) {
-                ThrowInfo(DataFormatBroken, "unexpected null in MCLV cluster_local_id");
+                ThrowInfo(DataFormatBroken,
+                          "unexpected null in MCLV cluster_local_id");
             }
             const int32_t* raw = arr.raw_values();
             const int64_t n = arr.length();
             for (int64_t i = 0; i < n; ++i) {
                 const int32_t id = raw[i];
                 if (id <= 0 || id == std::numeric_limits<int32_t>::max()) {
-                    ThrowInfo(DataFormatBroken,
-                              "invalid MCLV cluster_local_id {} at chunk row {}",
-                              id,
-                              i);
+                    ThrowInfo(
+                        DataFormatBroken,
+                        "invalid MCLV cluster_local_id {} at chunk row {}",
+                        id,
+                        i);
                 }
                 ++actual_hist[id];
                 result.cluster_ids.push_back(id);
@@ -284,22 +299,22 @@ AppendClusterStats(std::span<const uint8_t> bytes,
             }
         }
         if (actual_hist.size() != summary_entries.size()) {
-            ThrowInfo(
-                DataFormatBroken,
-                "MCLV decoded column histogram ({} buckets) does not match footer summary ({} buckets)",
-                actual_hist.size(),
-                summary_entries.size());
+            ThrowInfo(DataFormatBroken,
+                      "MCLV decoded column histogram ({} buckets) does not "
+                      "match footer summary ({} buckets)",
+                      actual_hist.size(),
+                      summary_entries.size());
         }
         auto it = actual_hist.begin();
         for (const auto& [want_cid, want_cnt] : summary_entries) {
             if (it->first != want_cid ||
                 it->second != static_cast<int64_t>(want_cnt)) {
-                ThrowInfo(
-                    DataFormatBroken,
-                    "MCLV decoded column count mismatch for cluster_local_id {} (got={}, want={})",
-                    want_cid,
-                    it->second,
-                    want_cnt);
+                ThrowInfo(DataFormatBroken,
+                          "MCLV decoded column count mismatch for "
+                          "cluster_local_id {} (got={}, want={})",
+                          want_cid,
+                          it->second,
+                          want_cnt);
             }
             ++it;
         }
@@ -317,7 +332,8 @@ ReadClusterStats(storage::ChunkManager& manager,
                  int64_t expected_group_id = 0) {
     if (paths.size() != 1 || paths[0].empty() || expected_rows <= 0) {
         ThrowInfo(DataFormatBroken,
-                  "normal Vector L2 segment requires exactly 1 non-empty MCLV Parquet file");
+                  "normal Vector L2 segment requires exactly 1 non-empty MCLV "
+                  "Parquet file");
     }
     const auto& path = paths[0];
     const auto size = manager.Size(path);
@@ -326,7 +342,9 @@ ReadClusterStats(storage::ChunkManager& manager,
     if (size < 12 ||
         static_cast<uint64_t>(size) >
             kHeadroom + static_cast<uint64_t>(expected_rows) * 16ULL) {
-        ThrowInfo(DataFormatBroken, "MCLV Parquet file size {} is out of range", size);
+        ThrowInfo(DataFormatBroken,
+                  "MCLV Parquet file size {} is out of range",
+                  size);
     }
     std::vector<uint8_t> bytes(size);
     if (manager.Read(path, bytes.data(), size) != size) {

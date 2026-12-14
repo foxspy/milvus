@@ -189,7 +189,7 @@ func (c *headSnapshotCache) evictUnpinnedNow() {
 }
 
 // Acquire pins (Refs++) or synchronously loads the HeadSnapshotBinding for (ClusterScope, version, snap_ref.Path).
-// Shared singleflight loads run under a detached context tied to the cache lifecycle so cancelling
+// Shared singleflight loads run under a detached context tied to the cache lifecycle so canceling
 // one superseded preparing view never poisons a concurrent live view sharing the same snapshot.
 // While pinned (Refs > 0), the binding is removed from unpinnedLRU and can never be evicted.
 func (c *headSnapshotCache) Acquire(ctx context.Context, ref *clusteringpb.ClusterSnapshotRef) (*HeadSnapshotBinding, error) {

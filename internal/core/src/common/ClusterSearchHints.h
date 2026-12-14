@@ -50,8 +50,7 @@ IsClusterSupportedKnowhereIndexType(std::string_view index_type) noexcept {
            index_type == knowhere::IndexEnum::INDEX_FAISS_IVFSQ_CC ||
            index_type == knowhere::IndexEnum::INDEX_FAISS_IVFPQ ||
            index_type == knowhere::IndexEnum::INDEX_FAISS_IVFRABITQ ||
-           index_type ==
-               knowhere::IndexEnum::INDEX_FAISS_IVFRABITQ_FASTSCAN ||
+           index_type == knowhere::IndexEnum::INDEX_FAISS_IVFRABITQ_FASTSCAN ||
            index_type == knowhere::IndexEnum::INDEX_FAISS_SCANN ||
            index_type == knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR ||
            index_type == knowhere::IndexEnum::INDEX_DISKANN ||
@@ -159,8 +158,8 @@ CopyClusterSearchHints(int64_t rows,
         }
         auto& hint = result->queries[q].emplace();
         hint.clusters.assign(ids + begin, ids + end);
-        if (total_mccc != nullptr && total_mccc[q] > 0 &&
-            budget_k != nullptr && budget_k[q] > 0) {
+        if (total_mccc != nullptr && total_mccc[q] > 0 && budget_k != nullptr &&
+            budget_k[q] > 0) {
             const int32_t min_k =
                 minimal_k != nullptr && minimal_k[q] > 0 ? minimal_k[q] : 0;
             result->budgets[q] =
@@ -211,11 +210,10 @@ TryParseClusterParamInt64(const nlohmann::json& value) noexcept {
 // query in `active_hints` is HINT_MODE_UNCONSTRAINED_FALLBACK (`!queries[q].has_value()`)
 // carrying `budgets[q].minimal_k > 0` (group hit with 0 local centroid hits).
 inline bool
-ClampClusterMinimalScopeSearchParams(
-    nlohmann::json& search_params,
-    std::string_view index_type,
-    int64_t topk,
-    const ClusterSearchHints& active_hints) {
+ClampClusterMinimalScopeSearchParams(nlohmann::json& search_params,
+                                     std::string_view index_type,
+                                     int64_t topk,
+                                     const ClusterSearchHints& active_hints) {
     const size_t nq = active_hints.queries.size();
     if (nq == 0 || active_hints.budgets.size() != nq || topk <= 0) {
         return false;

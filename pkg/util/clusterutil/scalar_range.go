@@ -20,10 +20,11 @@ import (
 	"math"
 	"sort"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"google.golang.org/protobuf/proto"
 )
 
 // IsScalarClusterDataType reports whether dtype is supported by Scalar Cluster Index (Group = Range).
@@ -304,6 +305,7 @@ func ValidateScalarRanges(dtype schemapb.DataType, ranges []*clusteringpb.Scalar
 		return invalid("invalid scalar cluster range count %d (must be 1..%d)", len(ranges), MaxActiveClusterGroups)
 	}
 	seen := make(map[int64]struct{}, len(ranges))
+	var prev *clusteringpb.ScalarGroupRange
 	for i, r := range ranges {
 		if r == nil || r.GetGroupId() <= 0 {
 			return invalid("invalid scalar cluster range at index %d", i)
@@ -317,7 +319,6 @@ func ValidateScalarRanges(dtype schemapb.DataType, ranges []*clusteringpb.Scalar
 				return invalid("first scalar range must be unbounded below (-inf)")
 			}
 		} else {
-			prev := ranges[i-1]
 			if prev.GetUpperBound() == nil || r.GetLowerBound() == nil {
 				return invalid("interior scalar range boundary missing at index %d", i)
 			}
@@ -343,10 +344,11 @@ func ValidateScalarRanges(dtype schemapb.DataType, ranges []*clusteringpb.Scalar
 			if err != nil {
 				return invalid("invalid scalar range bounds at index %d: %v", i, err)
 			}
-			if cmp > 0 || (cmp == 0 && !(r.GetIncludeLower() && r.GetIncludeUpper())) {
+			if cmp > 0 || (cmp == 0 && (!r.GetIncludeLower() || !r.GetIncludeUpper())) {
 				return invalid("empty or inverted scalar range at index %d", i)
 			}
 		}
+		prev = r
 	}
 	return nil
 }
@@ -374,7 +376,7 @@ func ValidateSingleScalarRange(dtype schemapb.DataType, expectedGroupID int64, r
 		if err != nil {
 			return invalid("invalid bounds on scalar group %d: %v", expectedGroupID, err)
 		}
-		if cmp > 0 || (cmp == 0 && !(r.GetIncludeLower() && r.GetIncludeUpper())) {
+		if cmp > 0 || (cmp == 0 && (!r.GetIncludeLower() || !r.GetIncludeUpper())) {
 			return invalid("empty or inverted scalar_range on group %d", expectedGroupID)
 		}
 	}

@@ -18,10 +18,10 @@ package meta
 
 import (
 	"context"
-	"errors"
 	"sync/atomic"
 	"testing"
 
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -745,7 +745,18 @@ type ambiguousCommitLedgerCatalog struct {
 	*datacoordkv.Catalog
 	ambiguousCommits atomic.Int32
 	failReads        atomic.Int32
+	failViewReads    atomic.Int32
 	onRead           func(scope *clusteringpb.ClusterScope)
+}
+
+func (c *ambiguousCommitLedgerCatalog) ListClusterRecoveryDataViews(
+	ctx context.Context,
+	collectionID int64,
+) ([]*viewpb.DataViewOfCollection, error) {
+	if c.failViewReads.Add(-1) >= 0 {
+		return nil, errors.New("injected transient etcd DataView read failure")
+	}
+	return c.Catalog.ListClusterRecoveryDataViews(ctx, collectionID)
 }
 
 func (c *ambiguousCommitLedgerCatalog) Update(ctx context.Context, actions ...metastore.UpdateAction) error {
@@ -1011,9 +1022,18 @@ func TestReconcilePersistedClusterPublishLocksBeforeLedgerReadAndRequiresBothRea
 		}
 	}
 
-	// 1. If GetClusterDeltaLedger fails transiently, alreadyLanded MUST be false and scope marked dirty!
-	wrappedCat.failReads.Store(1)
+	// 1a. If durable DataView read fails while ledger read succeeds, reconciliation MUST remain retryable
+	// without wiping in-memory SealedBatch!
+	wrappedCat.failViewReads.Store(1)
 	landed, conflicted := mt.ReconcilePersistedClusterPublish(ctx, scope, v1Ref, v2Ref, context.DeadlineExceeded)
+	require.False(t, landed, "must not report alreadyLanded when durable DataView read failed")
+	require.False(t, conflicted, "must not report conflicted when durable DataView read failed")
+	require.True(t, mt.DeltaLedger().IsScopeDirty(scope))
+	require.NotNil(t, mt.DeltaLedger().GetSealedBatch(scope), "in-memory SealedBatch must not be wiped before DataView syncs")
+
+	// 1b. If GetClusterDeltaLedger fails transiently, alreadyLanded MUST be false and scope marked dirty!
+	wrappedCat.failReads.Store(1)
+	landed, conflicted = mt.ReconcilePersistedClusterPublish(ctx, scope, v1Ref, v2Ref, context.DeadlineExceeded)
 	require.False(t, landed, "must not report alreadyLanded when durable ledger read failed")
 	require.False(t, conflicted)
 	require.True(t, lockHeldDuringRead.Load(), "LockScope(scope) must be held before reading GetClusterDeltaLedger")

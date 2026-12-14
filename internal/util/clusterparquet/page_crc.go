@@ -20,7 +20,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"errors"
 	"hash/crc32"
 	"io"
 	"math"
@@ -29,6 +28,7 @@ import (
 
 	"github.com/apache/arrow/go/v17/parquet"
 	"github.com/apache/arrow/go/v17/parquet/metadata"
+	"github.com/cockroachdb/errors"
 
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -341,7 +341,7 @@ func splicePageHeaderCRC(origHdr []byte, parsed parsedParquetPageHeader, crc int
 	out := make([]byte, 0, len(origHdr)+6)
 	out = append(out, origHdr[:parsed.afterField3Offset]...)
 	// Field 4 (crc: i32) immediately follows Field 3 -> delta = 1, compact type = compactI32 (0x05) -> 0x15.
-	out = append(out, byte((1<<4)|compactI32))
+	out = append(out, (1<<4)|compactI32)
 	out = binary.AppendUvarint(out, zigzagEncode32(crc))
 
 	tailPos := parsed.afterField3Offset
@@ -368,7 +368,7 @@ func splicePageHeaderCRC(origHdr []byte, parsed parsedParquetPageHeader, crc int
 		return nil, merr.WrapErrServiceInternalMsg("unexpected post-field-3 delta %d in Parquet PageHeader", oldDelta)
 	}
 	// Field ID was 3 + oldDelta (>= 5); relative to newly inserted Field 4 its delta is oldDelta - 1 (>= 1).
-	out = append(out, byte(((oldDelta-1)<<4)|lowType))
+	out = append(out, ((oldDelta-1)<<4)|lowType)
 	out = append(out, origHdr[tailPos+1:]...)
 	return out, nil
 }

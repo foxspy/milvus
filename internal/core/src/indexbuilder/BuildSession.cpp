@@ -1104,8 +1104,7 @@ BuildSession::Materialize() {
             if (below_min_effective_rows(materializer->ValidParentRows())) {
                 return nullptr;
             }
-            if (spec.use_cluster_data &&
-                !req_.vector_cluster_log_files.empty()) {
+            if (!req_.vector_cluster_log_files.empty()) {
                 materializer->SetClusterData(
                     ReadClusterStats(*file_manager_context_.chunkManagerPtr,
                                      req_.vector_cluster_log_files,
@@ -1149,8 +1148,7 @@ BuildSession::Materialize() {
                     materializer->PrimaryLayout().PhysicalRows())) {
                 return nullptr;
             }
-            if (spec.use_cluster_data &&
-                !req_.vector_cluster_log_files.empty()) {
+            if (!req_.vector_cluster_log_files.empty()) {
                 materializer->SetClusterData(
                     ReadClusterStats(*file_manager_context_.chunkManagerPtr,
                                      req_.vector_cluster_log_files,

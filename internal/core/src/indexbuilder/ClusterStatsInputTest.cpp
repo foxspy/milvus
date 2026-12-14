@@ -74,6 +74,7 @@ EncodeStatsParquetWithRawMeta(const std::vector<int32_t>& ids,
     auto sink = arrow::io::BufferOutputStream::Create().ValueOrDie();
     auto props = parquet::WriterProperties::Builder()
                      .compression(arrow::Compression::ZSTD)
+                     ->enable_page_checksum()
                      ->build();
     auto writer = parquet::arrow::FileWriter::Open(
                       *schema, arrow::default_memory_pool(), sink, props)
@@ -103,8 +104,10 @@ EncodeSummaryBase64(const std::vector<std::pair<int32_t, int32_t>>& pairs) {
         const uint32_t u_cid = static_cast<uint32_t>(cid);
         const uint32_t u_cnt = static_cast<uint32_t>(cnt);
         for (int b = 0; b < 4; ++b) {
-            raw_summary[idx * 8 + b] = static_cast<char>((u_cid >> (b * 8)) & 0xFF);
-            raw_summary[idx * 8 + 4 + b] = static_cast<char>((u_cnt >> (b * 8)) & 0xFF);
+            raw_summary[idx * 8 + b] =
+                static_cast<char>((u_cid >> (b * 8)) & 0xFF);
+            raw_summary[idx * 8 + 4 + b] =
+                static_cast<char>((u_cnt >> (b * 8)) & 0xFF);
         }
         ++idx;
     }
@@ -119,13 +122,13 @@ EncodeStatsParquet(const std::vector<int32_t>& ids,
     for (auto id : ids) {
         counts[id]++;
     }
-    std::vector<std::pair<int32_t, int32_t>> pairs(counts.begin(), counts.end());
-    return EncodeStatsParquetWithRawMeta(
-        ids,
-        format_ver,
-        std::to_string(group_id),
-        std::to_string(ids.size()),
-        EncodeSummaryBase64(pairs));
+    std::vector<std::pair<int32_t, int32_t>> pairs(counts.begin(),
+                                                   counts.end());
+    return EncodeStatsParquetWithRawMeta(ids,
+                                         format_ver,
+                                         std::to_string(group_id),
+                                         std::to_string(ids.size()),
+                                         EncodeSummaryBase64(pairs));
 }
 
 TEST(ClusterStatsCodecTest, PreservesStableIdsFromParquetMCLV) {
@@ -185,7 +188,6 @@ class GlobalClusterPipelineTest : public SourceBuildTest {
     Check(const std::string& metric,
           int32_t version =
               knowhere::Version::GetMaximumVersion().VersionNumber(),
-          bool expect_directory = true,
           bool field_nullable = false) {
         constexpr int64_t rows = 128, dim = 16, count = 4;
         auto prepared = Prepare(type,
@@ -228,7 +230,6 @@ class GlobalClusterPipelineTest : public SourceBuildTest {
         auto owner = Open(prepared, stats);
         auto* reader = dynamic_cast<const index::IVectorReader*>(owner.get());
         ASSERT_NE(reader, nullptr);
-        EXPECT_EQ(reader->HasClusterSearchLayout(rows), expect_directory);
         constexpr int64_t query_row = 7;
         std::vector<T> queries(3 * dim);
         for (int q = 0; q < 3; ++q) {
@@ -287,17 +288,11 @@ class GlobalClusterPipelineTest : public SourceBuildTest {
             EXPECT_EQ(result.seg_offsets_[0], query_row);
         }
         EXPECT_EQ(LeafCounter(batches, "mixed"), mixed + 1);
-        if (reader->HasClusterSearchLayout(rows)) {
-            EXPECT_EQ(LeafCounter(decisions, "mixed_fallback"),
-                      partial_rows + 1);
-        } else {
-            EXPECT_EQ(LeafCounter(decisions, "mixed_fallback"),
-                      partial_rows + 2);
-        }
+        EXPECT_EQ(LeafCounter(decisions, "mixed_fallback"), partial_rows + 1);
         EXPECT_EQ(result.seg_offsets_[2], -1);
-        const float want_sentinel =
-            PositivelyRelated(metric) ? -std::numeric_limits<float>::max()
-                                      : std::numeric_limits<float>::max();
+        const float want_sentinel = PositivelyRelated(metric)
+                                        ? -std::numeric_limits<float>::max()
+                                        : std::numeric_limits<float>::max();
         EXPECT_FLOAT_EQ(result.distances_[2], want_sentinel);
     }
 };
@@ -305,15 +300,15 @@ class GlobalClusterPipelineTest : public SourceBuildTest {
 TEST_F(GlobalClusterPipelineTest, FP32L2) {
     Check<float, DataType::VECTOR_FLOAT>("L2");
 }
-TEST_F(GlobalClusterPipelineTest, NullableSchemaZeroNullNormalGroupUsesClusterHints) {
+TEST_F(GlobalClusterPipelineTest,
+       NullableSchemaZeroNullNormalGroupUsesClusterHints) {
     Check<float, DataType::VECTOR_FLOAT>(
         "L2",
         knowhere::Version::GetMaximumVersion().VersionNumber(),
-        true,
         /*field_nullable=*/true);
 }
 TEST_F(GlobalClusterPipelineTest, LegacyHnswBuildAndSearchRemainOrdinary) {
-    Check<float, DataType::VECTOR_FLOAT>("L2", 8, false);
+    Check<float, DataType::VECTOR_FLOAT>("L2", 8);
 }
 TEST_F(GlobalClusterPipelineTest, InnerProductUsesClusterHints) {
     Check<float, DataType::VECTOR_FLOAT>("IP");
@@ -331,18 +326,19 @@ TEST_F(GlobalClusterPipelineTest, BF16Cosine) {
 TEST_F(ClusterStatsBuildTest,
        ReadSingleParquetMCLVAndRejectMultiFileOrCorruptInput) {
     // 1. Supported cluster-layout index (HNSW) reads MCLV and rejects corrupt sidecars.
-    auto hnsw_prepared =
-        Prepare(DataType::VECTOR_FLOAT,
-                DataType::NONE,
-                false,
-                knowhere::IndexEnum::INDEX_HNSW,
-                3,
-                2,
-                {{knowhere::meta::METRIC_TYPE, "L2"},
-                 {knowhere::indexparam::HNSW_M, 16},
-                 {knowhere::indexparam::EFCONSTRUCTION, 96}},
-                3,
-                knowhere::Version::GetMaximumVersion().VersionNumber());
+    const auto max_version =
+        knowhere::Version::GetMaximumVersion().VersionNumber();
+    auto hnsw_prepared = Prepare(DataType::VECTOR_FLOAT,
+                                 DataType::NONE,
+                                 false,
+                                 knowhere::IndexEnum::INDEX_HNSW,
+                                 3,
+                                 2,
+                                 {{knowhere::meta::METRIC_TYPE, "L2"},
+                                  {knowhere::indexparam::HNSW_M, 16},
+                                  {knowhere::indexparam::EFCONSTRUCTION, 96}},
+                                 3,
+                                 max_version);
     auto& manager = *hnsw_prepared.file_manager_context.chunkManagerPtr;
     const auto a = directory_->Path() + "/stats/20.parquet";
     const auto b = directory_->Path() + "/stats/1.parquet";
@@ -362,11 +358,14 @@ TEST_F(ClusterStatsBuildTest,
     vectors->FillFieldData(values, 3);
     WriteInsert(hnsw_prepared, vectors);
     EXPECT_FALSE(Publish(hnsw_prepared).Files().empty());
+    auto valid_bytes_a = bytes_a;
     bytes_a.back() ^= 1;
     manager.Write(a, bytes_a.data(), bytes_a.size());
+    EXPECT_ANY_THROW(ReadClusterStats(manager, {a}, 3));
     EXPECT_ANY_THROW(Publish(hnsw_prepared));
 
-    // 2. Unsupported cluster-layout index (FLAT) skips MCLV download/decode entirely (F24).
+    // 2. Non-cluster-layout index (FLAT) also receives ClusterData cleanly and ignores it during build.
+    manager.Write(a, valid_bytes_a.data(), valid_bytes_a.size());
     auto flat_prepared =
         Prepare(DataType::VECTOR_FLOAT,
                 DataType::NONE,
@@ -377,8 +376,7 @@ TEST_F(ClusterStatsBuildTest,
                 {{knowhere::meta::METRIC_TYPE, "L2"}},
                 3,
                 knowhere::Version::GetMaximumVersion().VersionNumber());
-    flat_prepared.request.vector_cluster_log_files = {
-        directory_->Path() + "/stats/missing_or_unused.parquet"};
+    flat_prepared.request.vector_cluster_log_files = {a};
     WriteInsert(flat_prepared, vectors);
     EXPECT_FALSE(Publish(flat_prepared).Files().empty());
 }
@@ -454,10 +452,9 @@ TEST_F(ClusterStatsBuildTest,
     };
 
     // Footer summary claims {1: 3} while physical column holds {2, 2, 2}.
-    expect_broken(
-        EncodeStatsParquetWithRawMeta(
-            {2, 2, 2}, "1", "9", "3", EncodeSummaryBase64({{1, 3}})),
-        3);
+    expect_broken(EncodeStatsParquetWithRawMeta(
+                      {2, 2, 2}, "1", "9", "3", EncodeSummaryBase64({{1, 3}})),
+                  3);
 
     // Footer summary swaps bucket counts ({1: 2, 2: 1} vs physical {1, 2, 2}).
     expect_broken(
@@ -478,12 +475,19 @@ TEST_F(ClusterStatsBuildTest,
 
     // Trailing non-digits in group_id / num_rows must not pass std::stoll.
     const auto valid_summary = EncodeSummaryBase64({{1, 2}});
-    expect_broken(
-        EncodeStatsParquetWithRawMeta({1, 1}, "1", "9trailing", "2", valid_summary),
-        2);
-    expect_broken(
-        EncodeStatsParquetWithRawMeta({1, 1}, "1", "9", "2trailing", valid_summary),
-        2);
+    expect_broken(EncodeStatsParquetWithRawMeta(
+                      {1, 1}, "1", "9trailing", "2", valid_summary),
+                  2);
+    expect_broken(EncodeStatsParquetWithRawMeta(
+                      {1, 1}, "1", "9", "2trailing", valid_summary),
+                  2);
+
+    // Corrupting a data-page payload byte (after 4-byte PAR1 magic, well before footer)
+    // must fail page CRC32 verification with DataFormatBroken.
+    auto crc_corrupt = EncodeStatsParquet({11, 22, 11, 33});
+    ASSERT_GT(crc_corrupt.size(), 64U);
+    crc_corrupt[24] ^= 0x5A;
+    expect_broken(crc_corrupt, 4);
 
     // Short remote read must throw retryable FileReadFailed instead of DataFormatBroken.
     auto prepared =
@@ -500,7 +504,8 @@ TEST_F(ClusterStatsBuildTest,
     auto valid_bytes = EncodeStatsParquet({1, 2});
     prepared.file_manager_context.chunkManagerPtr->Write(
         path, valid_bytes.data(), valid_bytes.size());
-    ShortReadChunkManager short_cm(prepared.file_manager_context.chunkManagerPtr);
+    ShortReadChunkManager short_cm(
+        prepared.file_manager_context.chunkManagerPtr);
     try {
         (void)ReadClusterStats(short_cm, {path}, 2);
         FAIL() << "expected FileReadFailed";

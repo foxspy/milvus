@@ -113,11 +113,10 @@ SearchOnSealedIndex(const FieldMeta& field,
     // Cluster hint fast-path on sealed non-FLAT vector indexes:
     //   1. Gather only queries that target at least one cluster on this segment (dropping empty-hint
     //      queries before Knowhere; if all are empty, Scatter empty results with zero index work).
-    //   2. Forward BatchSearchHints only when the loaded index actually built a cluster layout
-    //      (`HasClusterSearchLayout`), otherwise run ordinary ANN search on the gathered subset.
+    //   2. Forward BatchSearchHints directly on the query DataSet; whether to consume or ignore
+    //      intra-segment cluster hints is decided by the index implementation itself.
     //   3. After search, `batch->Scatter` restores original [0, orig_nq) positions for reducers.
     std::optional<ClusterQueryBatch> batch;
-    bool has_cluster_layout = false;
     if (const auto& hints = search_info.cluster_search_hints;
         hints && query_offsets == nullptr &&
         IsDenseFloatVectorDataType(field.get_data_type()) &&
@@ -134,20 +133,12 @@ SearchOnSealedIndex(const FieldMeta& field,
                       num_queries,
                       GetDataTypeSize(field.get_data_type(), dim),
                       hints);
-        has_cluster_layout =
-            batch->NQ() > 0 &&
-            reader.HasClusterSearchLayout(hints->expected_rows);
-        if (has_cluster_layout) {
-            const auto ordinary = std::count_if(
-                hints->queries.begin(),
-                hints->queries.end(),
-                [](const auto& query) { return !query.has_value(); });
-            milvus::monitor::ObserveClusterLeaf(
-                batch->NQ() - ordinary, num_queries - batch->NQ(), ordinary);
-        } else {
-            milvus::monitor::ObserveClusterLeaf(
-                0, num_queries - batch->NQ(), batch->NQ());
-        }
+        const auto ordinary =
+            std::count_if(hints->queries.begin(),
+                          hints->queries.end(),
+                          [](const auto& query) { return !query.has_value(); });
+        milvus::monitor::ObserveClusterLeaf(
+            batch->NQ() - ordinary, num_queries - batch->NQ(), ordinary);
         num_queries = batch->NQ();
         if (num_queries == 0) {
             search_result.total_nq_ = 0;
@@ -175,7 +166,7 @@ SearchOnSealedIndex(const FieldMeta& field,
     }
 
     dataset->SetIsSparse(is_sparse);
-    if (batch && has_cluster_layout) {
+    if (batch) {
         dataset->SetSearchHints(batch->Hints()->queries);
     }
 
@@ -215,10 +206,7 @@ SearchOnSealedIndex(const FieldMeta& field,
                                                  topK,
                                                  *batch->Hints());
         }
-        reader.Search(dataset,
-                      search_params,
-                      search_bitset,
-                      search_result);
+        reader.Search(dataset, search_params, search_bitset, search_result);
     }
     FinalizeVectorSearchOffsets(
         search_result,
@@ -266,8 +254,7 @@ SearchOnSealedColumn(const FieldMeta& field,
     std::optional<ClusterQueryBatch> batch;
     if (const auto& hints = search_info.cluster_search_hints;
         hints && query_offsets == nullptr &&
-        IsDenseFloatVectorDataType(data_type) &&
-        !search_info.has_group_by() &&
+        IsDenseFloatVectorDataType(data_type) && !search_info.has_group_by() &&
         !search_info.iterative_filter_execution &&
         !search_info.iterator_v2_info_.has_value() &&
         !milvus::exec::UseVectorIterator(search_info) &&
@@ -275,10 +262,8 @@ SearchOnSealedColumn(const FieldMeta& field,
         !search_info.metric_type_.empty() &&
         row_count == hints->expected_rows &&
         hints->Valid(hints->expected_rows, field_id.get(), num_queries)) {
-        batch.emplace(query_data,
-                      num_queries,
-                      GetDataTypeSize(data_type, dim),
-                      hints);
+        batch.emplace(
+            query_data, num_queries, GetDataTypeSize(data_type, dim), hints);
         milvus::monitor::ObserveClusterLeaf(
             0, num_queries - batch->NQ(), batch->NQ());
         num_queries = batch->NQ();

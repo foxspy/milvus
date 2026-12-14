@@ -339,7 +339,7 @@ func NewMetaMemoryKV() *metaMemoryKV {
 
 func (mm *metaMemoryKV) evalPredicatesLocked(ctx context.Context, preds []predicates.Predicate) error {
 	for _, pred := range preds {
-		exists, err := mm.MemoryKV.Has(ctx, pred.Key())
+		exists, err := mm.Has(ctx, pred.Key())
 		if err != nil {
 			return err
 		}
@@ -356,7 +356,7 @@ func (mm *metaMemoryKV) evalPredicatesLocked(ctx context.Context, preds []predic
 			if !exists {
 				return predicates.ErrNotMet
 			}
-			val, err := mm.MemoryKV.Load(ctx, pred.Key())
+			val, err := mm.Load(ctx, pred.Key())
 			if err != nil {
 				return err
 			}

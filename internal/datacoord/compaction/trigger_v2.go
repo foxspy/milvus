@@ -360,6 +360,9 @@ func (m *CompactionTriggerManager) handleTicker(ctx context.Context, tickerType 
 		}
 	}
 	pol, exists := m.policies[tickerType]
+	if tickerType == ClusteringTicker && !Params.DataCoordCfg.ClusterIndexEnable.GetAsBool() && m.clusteringPolicy != nil {
+		pol, exists = m.clusteringPolicy, true
+	}
 	if !exists {
 		mlog.Warn(ctx, "Policy not found for ticker type", mlog.Any("tickerType", tickerType))
 		return
@@ -490,19 +493,24 @@ func (m *CompactionTriggerManager) ManualTrigger(ctx context.Context, req *milvu
 		views, triggerID, err = m.l0Policy.TriggerOneCollection(ctx, collectionID)
 		events[policy.TriggerTypeLevelZeroViewManual] = views
 	} else if isClustering {
-		if !Params.DataCoordCfg.EnableCompaction.GetAsBool() || !Params.DataCoordCfg.ClusterIndexEnable.GetAsBool() {
-			return 0, nil
-		}
-		views, triggerID, err = m.clusterIndexPolicy.TriggerOneCollection(ctx, collectionID, true)
-		if err == nil && len(views) == 0 && m.clusterMaintenance != nil {
-			var scheduled bool
-			triggerID, scheduled, err = m.clusterMaintenance.triggerInitialAnalyzeForCollection(ctx, collection)
-			if err == nil && scheduled {
-				return triggerID, nil
+		if Params.DataCoordCfg.ClusterIndexEnable.GetAsBool() {
+			if !Params.DataCoordCfg.EnableCompaction.GetAsBool() {
+				return 0, nil
 			}
-		}
-		if len(views) > 0 {
-			events[policy.TriggerTypeClusterShuffle] = views
+			views, triggerID, err = m.clusterIndexPolicy.TriggerOneCollection(ctx, collectionID, true)
+			if err == nil && len(views) == 0 && m.clusterMaintenance != nil {
+				var scheduled bool
+				triggerID, scheduled, err = m.clusterMaintenance.triggerInitialAnalyzeForCollection(ctx, collection)
+				if err == nil && scheduled {
+					return triggerID, nil
+				}
+			}
+			if len(views) > 0 {
+				events[policy.TriggerTypeClusterShuffle] = views
+			}
+		} else if m.clusteringPolicy != nil {
+			views, triggerID, err = m.clusteringPolicy.TriggerOneCollection(ctx, collectionID, true)
+			events[policy.TriggerTypeClustering] = views
 		}
 	}
 	if err != nil {

@@ -480,8 +480,7 @@ VectorDiskBuildMaterializer::TryReserveBuild() {
         .rows = static_cast<int64_t>(physical_rows_),
         .dim = raw_dim_,
         .embedding_list_count =
-            embedding_list_ ? static_cast<int64_t>(physical_valid_parents_)
-                            : 0,
+            embedding_list_ ? static_cast<int64_t>(physical_valid_parents_) : 0,
         .has_cluster_data = cluster_data_ != nullptr};
     return std::visit(
         [&shape](auto& builder) {

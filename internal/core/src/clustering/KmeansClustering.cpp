@@ -715,12 +715,11 @@ ParseProcMeminfoAvailableBytes(std::istream& meminfo) {
 }
 
 uint64_t
-IntersectHostAndCgroupAvailableBytes(
-    uint64_t host_avail_bytes,
-    std::optional<uint64_t> cgroup_v2_max,
-    std::optional<uint64_t> cgroup_v2_current,
-    std::optional<uint64_t> cgroup_v1_limit,
-    std::optional<uint64_t> cgroup_v1_usage) {
+IntersectHostAndCgroupAvailableBytes(uint64_t host_avail_bytes,
+                                     std::optional<uint64_t> cgroup_v2_max,
+                                     std::optional<uint64_t> cgroup_v2_current,
+                                     std::optional<uint64_t> cgroup_v1_limit,
+                                     std::optional<uint64_t> cgroup_v1_usage) {
     constexpr uint64_t kCgroupUnlimitedThreshold = 1ULL << 62;
     uint64_t avail = host_avail_bytes;
     const auto apply_cgroup = [&](std::optional<uint64_t> limit,
@@ -750,10 +749,10 @@ ComputeAnalyzeMemoryBudget(uint64_t mem_budget_bytes,
         return {0, requested_clusters, desired_samples};
     }
     // 85% usable workspace without uint64_t multiplication overflow.
-    const uint64_t usable_budget_bytes = std::max<uint64_t>(
-        1ULL,
-        (mem_budget_bytes / 100ULL) * 85ULL +
-            ((mem_budget_bytes % 100ULL) * 85ULL) / 100ULL);
+    const uint64_t usable_budget_bytes =
+        std::max<uint64_t>(1ULL,
+                           (mem_budget_bytes / 100ULL) * 85ULL +
+                               ((mem_budget_bytes % 100ULL) * 85ULL) / 100ULL);
     // Knowhere FaissKmeansClusterNode::Train simultaneously holds up to 3 FP32 centroid
     // buffers (`clustering.centroids`, `assign_index`, `best_centroids`).
     const uint64_t per_centroid_bytes =
@@ -763,7 +762,8 @@ ComputeAnalyzeMemoryBudget(uint64_t mem_budget_bytes,
         const uint64_t max_k_u64 = std::max<uint64_t>(
             1ULL, (usable_budget_bytes / 2ULL) / per_centroid_bytes);
         const int64_t k_cap =
-            max_k_u64 > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())
+            max_k_u64 >
+                    static_cast<uint64_t>(std::numeric_limits<int64_t>::max())
                 ? std::numeric_limits<int64_t>::max()
                 : static_cast<int64_t>(max_k_u64);
         capped_clusters =
@@ -884,52 +884,17 @@ KmeansClustering::VisitInitSegment(
         seen += data->get_num_rows();
         consume(data);
     };
-    if (input.source == InitSegmentInput::Source::Manifest) {
-        AssertInfo(context_.loon_ffi_properties,
-                   "missing Analyze manifest reader properties");
-        storage::IterateFieldDataFromManifest(
-            input.manifest,
-            context_.loon_ffi_properties,
-            context_.fieldDataMeta,
-            static_cast<DataType>(info.field_schema().data_type()),
-            info.dim(),
-            static_cast<DataType>(info.field_schema().element_type()),
-            std::nullopt,
-            visitor);
-    } else if (input.source == InitSegmentInput::Source::Packed) {
-        const auto& declared = input.paths;
-        if (expected == 0 && declared.empty()) {
-            return;
-        }
-        const auto dtype =
-            static_cast<DataType>(info.field_schema().data_type());
-        const auto outcome = storage::detail::VisitFieldDataFromStorageV2Paged(
-            {std::vector<std::string>(declared.begin(), declared.end())},
-            info.field_schema().fieldid(),
-            dtype,
-            static_cast<DataType>(info.field_schema().element_type()),
-            info.dim(),
-            context_.fs,
-            [&](FieldDataPtr data) {
-                visitor(std::move(data));
-                return storage::VisitControl::Continue;
-            },
-            /*max_rows=*/0,
-            /*offset=*/0);
-        if (outcome != storage::VisitOutcome::Exhausted) {
-            ThrowInfo(DataFormatBroken, "missing Analyze packed vector field");
-        }
-    } else {
-        auto paths = input.paths;
-        storage::SortByPath(paths);
-        for (const auto& path : paths) {
-            CheckInitCanceled(canceled);
-            Config read;
-            read[INSERT_FILES_KEY] = std::vector<std::string>{path};
-            auto data = file_manager_->CacheRawDataToMemory(read);
-            for (auto& field : data) {
-                visitor(std::move(field));
-            }
+    AssertInfo(input.source == InitSegmentInput::Source::Binlog,
+               "VisitInitSegment expects raw binlog source");
+    auto paths = input.paths;
+    storage::SortByPath(paths);
+    for (const auto& path : paths) {
+        CheckInitCanceled(canceled);
+        Config read;
+        read[INSERT_FILES_KEY] = std::vector<std::string>{path};
+        auto data = file_manager_->CacheRawDataToMemory(read);
+        for (auto& field : data) {
+            visitor(std::move(field));
         }
     }
     if (seen != expected) {
@@ -1025,10 +990,10 @@ KmeansClustering::RunClusterStatsInitTyped(
     } else {
         const uint64_t host_avail = QueryHostAvailableMemoryBytes();
         if (host_avail > 0) {
-            mem_budget_bytes = std::max<uint64_t>(
-                1ULL,
-                (host_avail / 5ULL) * 4ULL +
-                    ((host_avail % 5ULL) * 4ULL) / 5ULL);
+            mem_budget_bytes =
+                std::max<uint64_t>(1ULL,
+                                   (host_avail / 5ULL) * 4ULL +
+                                       ((host_avail % 5ULL) * 4ULL) / 5ULL);
         }
     }
     const auto budget_plan = ComputeAnalyzeMemoryBudget(
@@ -1076,28 +1041,27 @@ KmeansClustering::RunClusterStatsInitTyped(
         reinterpret_cast<uint8_t*>(training.data()),
         [&] { CheckInitCanceled(canceled); },
         [&](int64_t id, const TrainingBatchVisitor& consume) {
-            VisitInitSegment(
-                info, id, canceled, [&](const FieldDataPtr& data) {
-                    const int64_t logical_n = data->get_num_rows();
-                    const auto* raw = static_cast<const uint8_t*>(data->Data());
-                    if (!data->IsNullable()) {
-                        consume(logical_n, [&](int64_t r) -> const uint8_t* {
-                            return raw + r * row_bytes;
-                        });
-                        return;
-                    }
-                    std::vector<int64_t> logical_to_phys(logical_n, -1);
-                    int64_t phys_cursor = 0;
-                    for (int64_t r = 0; r < logical_n; ++r) {
-                        if (data->is_valid(r)) {
-                            logical_to_phys[r] = phys_cursor++;
-                        }
-                    }
+            VisitInitSegment(info, id, canceled, [&](const FieldDataPtr& data) {
+                const int64_t logical_n = data->get_num_rows();
+                const auto* raw = static_cast<const uint8_t*>(data->Data());
+                if (!data->IsNullable()) {
                     consume(logical_n, [&](int64_t r) -> const uint8_t* {
-                        const int64_t p = logical_to_phys[r];
-                        return p < 0 ? nullptr : (raw + p * row_bytes);
+                        return raw + r * row_bytes;
                     });
+                    return;
+                }
+                std::vector<int64_t> logical_to_phys(logical_n, -1);
+                int64_t phys_cursor = 0;
+                for (int64_t r = 0; r < logical_n; ++r) {
+                    if (data->is_valid(r)) {
+                        logical_to_phys[r] = phys_cursor++;
+                    }
+                }
+                consume(logical_n, [&](int64_t r) -> const uint8_t* {
+                    const int64_t p = logical_to_phys[r];
+                    return p < 0 ? nullptr : (raw + p * row_bytes);
                 });
+            });
         });
 
     // Enforce std::isfinite across ALL metrics (L2 / IP / COSINE) and skip COSINE exact-zero vectors.
@@ -1147,7 +1111,8 @@ KmeansClustering::RunClusterStatsInitTyped(
     valid_samples = write_idx;
 
     LOG_INFO(
-        "Analyze {} training: {} input rows, {} sampled ({} valid geometric vectors, ratio={}); "
+        "Analyze {} training: {} input rows, {} sampled ({} valid geometric "
+        "vectors, ratio={}); "
         "read {} of {} blocks ({} physical rows)",
         info.buildid(),
         rows,
@@ -1235,10 +1200,10 @@ KmeansClustering::RunClusterStatsInitTyped(
     // Release sample buffer before BuildCompactionPlan.
     std::vector<T>().swap(training);
 
-    const double scale = (samples > 0 && rows > samples)
-                             ? static_cast<double>(rows) /
-                                   static_cast<double>(samples)
-                             : 1.0;
+    const double scale =
+        (samples > 0 && rows > samples)
+            ? static_cast<double>(rows) / static_cast<double>(samples)
+            : 1.0;
     std::vector<uint64_t> plan_counts(static_cast<size_t>(k_eff), 0ULL);
     uint64_t total_scaled = 0;
     int64_t non_empty_clusters = 0;
@@ -1259,8 +1224,8 @@ KmeansClustering::RunClusterStatsInitTyped(
 
     const uint64_t normal_cap =
         static_cast<uint64_t>(std::max<int32_t>(1, info.max_normal_groups()));
-    const uint64_t base_max_rows = static_cast<uint64_t>(
-        std::max<int64_t>(1, info.compaction_max_rows()));
+    const uint64_t base_max_rows =
+        static_cast<uint64_t>(std::max<int64_t>(1, info.compaction_max_rows()));
     const uint64_t ceil_per_group =
         (total_scaled + normal_cap - 1ULL) / normal_cap;
     const uint64_t effective_max_rows = std::max<uint64_t>(
@@ -1296,9 +1261,9 @@ KmeansClustering::RunClusterStatsInitTyped(
         GroupBucket b;
         b.centroids.reserve(g.centroids.size());
         for (uint32_t cid : g.centroids) {
-            AssertInfo(cid < static_cast<uint32_t>(k_eff) &&
-                           !seen_centroid[cid],
-                       "invalid or duplicate centroid in BuildCompactionPlan");
+            AssertInfo(
+                cid < static_cast<uint32_t>(k_eff) && !seen_centroid[cid],
+                "invalid or duplicate centroid in BuildCompactionPlan");
             seen_centroid[cid] = true;
             if (counts[cid] > 0) {
                 b.centroids.push_back(cid);
@@ -1359,10 +1324,10 @@ KmeansClustering::RunClusterStatsInitTyped(
     for (size_t gi = 0; gi < buckets.size(); ++gi) {
         for (uint32_t old_cid : buckets[gi].centroids) {
             const int32_t new_cid = old_to_new[old_cid];
-            AssertInfo(new_cid >= 0 &&
-                           static_cast<int64_t>(new_cid) < surviving_k,
-                       "unmapped surviving centroid {}",
-                       old_cid);
+            AssertInfo(
+                new_cid >= 0 && static_cast<int64_t>(new_cid) < surviving_k,
+                "unmapped surviving centroid {}",
+                old_cid);
             init_group_offsets_[static_cast<size_t>(new_cid)] =
                 static_cast<int32_t>(gi);
         }

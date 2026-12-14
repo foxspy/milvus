@@ -367,6 +367,7 @@ func SavePartitionStatsVersion(collectionID, partitionID int64, vchannel string,
 		Version:      version,
 	}}
 }
+
 // SaveClusterDeltaLedger returns a commit-marked UpdateAction that persists a
 // ClusterScope's pure inline double-buffered delta ledger atomically with its DataView.
 func SaveClusterDeltaLedger(scope *clusteringpb.ClusterScope, ledger *clusteringpb.ClusterDeltaLedgerProto) UpdateAction {

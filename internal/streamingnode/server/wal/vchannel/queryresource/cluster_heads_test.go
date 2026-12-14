@@ -320,7 +320,7 @@ func TestHeadSnapshotCacheSingleflightCancellationDoesNotPoisonConcurrentLiveVie
 
 	close(blockingCM.unblock)
 	got2 := <-resCh2
-	require.NoError(t, got2.err, "cancelling superseded view 1 must not poison live concurrent view 2")
+	require.NoError(t, got2.err, "canceling superseded view 1 must not poison live concurrent view 2")
 	require.NotNil(t, got2.binding)
 	require.NotNil(t, got2.binding.Head)
 

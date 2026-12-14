@@ -38,7 +38,8 @@ Hints(knowhere::BatchSearchHints queries) {
 }
 }  // namespace
 
-TEST(ClusterQueryBatch, CopiesThreeStateModesBudgetsAndRejectsMalformedMetadata) {
+TEST(ClusterQueryBatch,
+     CopiesThreeStateModesBudgetsAndRejectsMalformedMetadata) {
     uint8_t modes[] = {
         kClusterHintModeUnconstrainedFallback,
         kClusterHintModePrunedEmpty,
@@ -101,11 +102,10 @@ TEST(ClusterQueryBatch, UnaddressableOptionalHintsFallBackBeforeCopy) {
     const int64_t offsets[] = {0, 0};
     const int32_t ids[] = {1};
     const auto too_many = std::numeric_limits<int64_t>::max();
-    EXPECT_EQ(CopyClusterSearchHints(
-                  80, 101, &mode, too_many, offsets, nullptr, 0),
-              nullptr);
-    EXPECT_EQ(CopyClusterSearchHints(
-                  80, 101, &mode, 1, offsets, ids, too_many),
+    EXPECT_EQ(
+        CopyClusterSearchHints(80, 101, &mode, too_many, offsets, nullptr, 0),
+        nullptr);
+    EXPECT_EQ(CopyClusterSearchHints(80, 101, &mode, 1, offsets, ids, too_many),
               nullptr);
 }
 
@@ -119,7 +119,8 @@ TEST(ClusterQueryBatch, AllEmptyHasNoANNQueries) {
     EXPECT_EQ(batch.NQ(), 0);
 }
 
-TEST(ClusterQueryBatch, GatherPreservesTypedBytesAndScatterMetricAwareSentinels) {
+TEST(ClusterQueryBatch,
+     GatherPreservesTypedBytesAndScatterMetricAwareSentinels) {
     const uint16_t vectors[] = {0x1234, 0x5678, 0xABCD, 0xEF12, 0x3456, 0x789A};
     ClusterQueryBatch batch(vectors,
                             3,
@@ -222,7 +223,8 @@ TEST(ClusterQueryBatch, WhitelistsSupportedKnowhereCpuAnnIndexTypesOnly) {
     EXPECT_FALSE(IsClusterSupportedKnowhereIndexType(""));
 }
 
-TEST(ClusterQueryBatch, ExecPlanNodeVisitorSkipsPrunedEmptyFastReturnOnFlatIndex) {
+TEST(ClusterQueryBatch,
+     ExecPlanNodeVisitorSkipsPrunedEmptyFastReturnOnFlatIndex) {
     constexpr int64_t rows = 16;
     constexpr int dim = 8;
     constexpr int topK = 3;
@@ -304,8 +306,9 @@ TEST(ClusterQueryBatch, ExecPlanNodeVisitorSkipsPrunedEmptyFastReturnOnFlatIndex
     EXPECT_TRUE(ann_hinted->seg_offsets_.empty());
 }
 
-TEST(ClusterQueryBatch,
-     SealedSearchWithoutClusterLayoutAndColumnScanRunSurvivingQueriesAsOrdinary) {
+TEST(
+    ClusterQueryBatch,
+    SealedSearchWithoutClusterLayoutAndColumnScanRunSurvivingQueriesAsOrdinary) {
     constexpr int64_t rows = 16;
     constexpr int dim = 8;
     constexpr int topK = 3;
@@ -358,8 +361,8 @@ TEST(ClusterQueryBatch,
         EXPECT_EQ(col_hinted->seg_offsets_[topK + k], INVALID_SEG_OFFSET);
     }
 
-    // 2. Indexed segment without cluster layout (HasClusterSearchLayout == false):
-    //    q0 runs ordinary full-index search without cluster filter, q1 is pruned empty.
+    // 2. Indexed segment whose index ignores intra-segment cluster hints (IVF_FLAT):
+    //    q0 runs ordinary full-index search, q1 is pruned empty by ClusterQueryBatch.
     auto idx_segment = CreateSealedWithFieldDataLoaded(schema, data);
     auto vectors = data.get_col<float>(vec_fid);
     auto reader = BuildTestVectorIndex<float>(
@@ -419,8 +422,11 @@ TEST(ClusterQueryBatch, ClampMinimalScopeSearchParamsOnGroupHitFallback) {
 
     // When topK=32 > max_minimal_k=24, floor stays >= topK (32).
     nlohmann::json hnsw_topk_floor = {{"ef", 128}};
-    EXPECT_TRUE(ClampClusterMinimalScopeSearchParams(
-        hnsw_topk_floor, knowhere::IndexEnum::INDEX_HNSW_SQ, 32, fallback_hints));
+    EXPECT_TRUE(
+        ClampClusterMinimalScopeSearchParams(hnsw_topk_floor,
+                                             knowhere::IndexEnum::INDEX_HNSW_SQ,
+                                             32,
+                                             fallback_hints));
     EXPECT_EQ(hnsw_topk_floor.at("ef").get<int64_t>(), 32);
 
     // 2. DISKANN / AISAQ clamp both search_list and search_list_size.
@@ -433,12 +439,18 @@ TEST(ClusterQueryBatch, ClampMinimalScopeSearchParamsOnGroupHitFallback) {
     // 3. IVF & SCANN clamp nprobe = 1 (and SCANN clamps explicit reorder_k).
     nlohmann::json ivf_params = {{"nprobe", 32}};
     EXPECT_TRUE(ClampClusterMinimalScopeSearchParams(
-        ivf_params, knowhere::IndexEnum::INDEX_FAISS_IVFFLAT, 10, fallback_hints));
+        ivf_params,
+        knowhere::IndexEnum::INDEX_FAISS_IVFFLAT,
+        10,
+        fallback_hints));
     EXPECT_EQ(ivf_params.at("nprobe").get<int64_t>(), 1);
 
     nlohmann::json scann_params = {{"nprobe", 32}, {"reorder_k", 200}};
     EXPECT_TRUE(ClampClusterMinimalScopeSearchParams(
-        scann_params, knowhere::IndexEnum::INDEX_FAISS_SCANN, 10, fallback_hints));
+        scann_params,
+        knowhere::IndexEnum::INDEX_FAISS_SCANN,
+        10,
+        fallback_hints));
     EXPECT_EQ(scann_params.at("nprobe").get<int64_t>(), 1);
     EXPECT_EQ(scann_params.at("reorder_k").get<int64_t>(), 24);
 

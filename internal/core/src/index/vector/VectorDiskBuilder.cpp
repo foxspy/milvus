@@ -326,8 +326,7 @@ template <typename T>
 BuilderInputSpec
 VectorDiskBuilder<T>::InputSpec() const {
     return vector_builder::DeriveInputSpec(build_params_,
-                                           engine_->native_index,
-                                           engine_->IsEmbeddingList());
+                                           engine_->native_index);
 }
 
 template <typename T>
@@ -479,9 +478,7 @@ VectorDiskBuilder<T>::Build(const PreparedVectorBuildFiles<T>& input) && {
             auto dataset = input.tensor ? knowhere::GenDataSet(
                                               raw.rows, raw.dim, input.tensor)
                                         : knowhere::DataSetPtr{};
-            if (input.cluster_data &&
-                CanBuildClusterLayout(engine_->native_index.Node(),
-                                      embedding_list)) {
+            if (input.cluster_data && !embedding_list) {
                 if (!dataset) {
                     dataset = knowhere::GenDataSet(raw.rows, raw.dim, nullptr);
                 }

@@ -45,7 +45,9 @@ func (r *clusterRecord) TryColumn(fieldID FieldID) (arrow.Array, bool) {
 }
 
 func GetRecordVectorClusterData(record Record) *VectorClusterRecordData {
-	if r, ok := record.(interface{ ClusterData() *VectorClusterRecordData }); ok {
+	if r, ok := record.(interface {
+		ClusterData() *VectorClusterRecordData
+	}); ok {
 		return r.ClusterData()
 	}
 	return nil

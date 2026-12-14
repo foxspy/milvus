@@ -39,6 +39,7 @@ import (
 
 const (
 	maxHintEntries             = 1 << 20
+	maxHintSlots               = 1 << 21
 	defaultQueryHeadTopK       = int64(16) // knowhere.cluster.queryHeadTopK
 	defaultSegmentBudgetFactor = 5.0       // knowhere.cluster.querySegmentBudget
 	defaultSegmentMinimalK     = int32(20) // knowhere.cluster.querySegmentMinimalK
@@ -158,7 +159,7 @@ func CountSetBits(bitset []byte, numBits int) int {
 
 type queryRoutingConfig struct {
 	enableRouting    bool
-	searchOnGroupHit bool    // knowhere.cluster.querySearchOnGroupHit (default true)
+	searchOnGroupHit bool // knowhere.cluster.querySearchOnGroupHit (default true)
 	queryHeadTopK    int64
 	budgetFactor     float64 // c = knowhere.cluster.querySegmentBudget (default 5.0)
 	segmentMinK      int32   // minimal_k = knowhere.cluster.querySegmentMinimalK (default 20)
@@ -309,13 +310,14 @@ func (s ProbeShape) headTopK() int64 {
 // MCCC pruning. Failure falls back to ordinary search, never to a false empty result.
 func Route(ctx context.Context, bindings []*Binding, req *internalpb.SearchRequest, visible []Segment) map[int64]*clusteringpb.VectorSegmentSearchHints {
 	budget := maxHintEntries
-	return routeWithBudget(ctx, bindings, req, visible, &budget)
+	slots := maxHintSlots
+	return routeWithSlotsAndBudget(ctx, bindings, req, visible, &budget, &slots)
 }
 
-func newUniformSegmentHints(ver, groupID, fieldID, rows int64, nq int, mode clusteringpb.VectorQueryClusterHint_Mode) *clusteringpb.VectorSegmentSearchHints {
+func newUniformSegmentHints(ver, groupID, fieldID, rows int64, nq int, uniform *clusteringpb.VectorQueryClusterHint) *clusteringpb.VectorSegmentSearchHints {
 	qs := make([]*clusteringpb.VectorQueryClusterHint, nq)
 	for q := range qs {
-		qs[q] = &clusteringpb.VectorQueryClusterHint{Mode: mode}
+		qs[q] = uniform
 	}
 	return &clusteringpb.VectorSegmentSearchHints{
 		SnapshotVersion: ver,
@@ -417,14 +419,27 @@ func routeWithBudget(
 	visible []Segment,
 	remainingBudget *int,
 ) map[int64]*clusteringpb.VectorSegmentSearchHints {
-	if len(bindings) == 0 || len(visible) == 0 || remainingBudget == nil || *remainingBudget <= 0 {
+	slots := maxHintSlots
+	return routeWithSlotsAndBudget(ctx, bindings, req, visible, remainingBudget, &slots)
+}
+
+func routeWithSlotsAndBudget(
+	ctx context.Context,
+	bindings []*Binding,
+	req *internalpb.SearchRequest,
+	visible []Segment,
+	remainingBudget *int,
+	remainingSlots *int,
+) map[int64]*clusteringpb.VectorSegmentSearchHints {
+	if len(bindings) == 0 || len(visible) == 0 || remainingBudget == nil || *remainingBudget <= 0 ||
+		remainingSlots == nil || *remainingSlots <= 0 {
 		return nil
 	}
 	decoded, ok := decodeRouteRequest(req)
 	if !ok {
 		return nil
 	}
-	return routeDecodedWithBudget(ctx, decoded, bindings, visible, remainingBudget)
+	return routeDecodedWithSlotsAndBudget(ctx, decoded, bindings, visible, remainingBudget, remainingSlots)
 }
 
 func routeDecodedWithBudget(
@@ -434,7 +449,21 @@ func routeDecodedWithBudget(
 	visible []Segment,
 	remainingBudget *int,
 ) map[int64]*clusteringpb.VectorSegmentSearchHints {
-	if decoded == nil || len(bindings) == 0 || len(visible) == 0 || remainingBudget == nil || *remainingBudget <= 0 {
+	slots := maxHintSlots
+	return routeDecodedWithSlotsAndBudget(ctx, decoded, bindings, visible, remainingBudget, &slots)
+}
+
+func routeDecodedWithSlotsAndBudget(
+	ctx context.Context,
+	decoded *decodedRouteRequest,
+	bindings []*Binding,
+	visible []Segment,
+	remainingBudget *int,
+	remainingSlots *int,
+) map[int64]*clusteringpb.VectorSegmentSearchHints {
+	if decoded == nil || len(bindings) == 0 || len(visible) == 0 ||
+		remainingBudget == nil || *remainingBudget <= 0 ||
+		remainingSlots == nil || *remainingSlots <= 0 {
 		return nil
 	}
 	req := decoded.req
@@ -445,10 +474,23 @@ func routeDecodedWithBudget(
 	result := make(map[int64]*clusteringpb.VectorSegmentSearchHints)
 	entries := 0
 	limit := *remainingBudget
+	usedSlots := 0
+	slotLimit := *remainingSlots
 	budgetFactor := math.Float64frombits(shape.budgetFactorBits)
 	budgetK := max(int64(1), int64(math.Ceil(budgetFactor*float64(shape.topk))))
 	minimalK := shape.segmentMinK
 	nq := int(req.GetNq())
+
+	prunedEmptyHint := &clusteringpb.VectorQueryClusterHint{
+		Mode: clusteringpb.VectorQueryClusterHint_HINT_MODE_PRUNED_EMPTY,
+	}
+	unconstrainedFallbackHint := &clusteringpb.VectorQueryClusterHint{
+		Mode: clusteringpb.VectorQueryClusterHint_HINT_MODE_UNCONSTRAINED_FALLBACK,
+	}
+	minimalScopeFallbackHint := &clusteringpb.VectorQueryClusterHint{
+		Mode:     clusteringpb.VectorQueryClusterHint_HINT_MODE_UNCONSTRAINED_FALLBACK,
+		MinimalK: max(int32(1), minimalK),
+	}
 
 	for _, binding := range bindings {
 		if binding == nil || binding.Snapshot == nil || binding.Snapshot.GetVector() == nil || binding.Topology == nil {
@@ -488,14 +530,21 @@ func routeDecodedWithBudget(
 			continue
 		}
 
+		// Charge every (query, segment) slot against the request-wide slot budget BEFORE allocating hint arrays.
+		if int64(nq) > int64(slotLimit-usedSlots)/int64(len(scopeSegs)) {
+			return nil
+		}
+		scopeSlots := nq * len(scopeSegs)
+
 		// 1. Fast-path: partition has 0 non-zero normal clusters and 0 fallback groups.
 		if binding.ViewMCCC != nil && binding.NonZeroClusters == 0 && len(binding.FallbackGroups) == 0 {
+			usedSlots += scopeSlots
 			for _, seg := range scopeSegs {
-				mode := clusteringpb.VectorQueryClusterHint_HINT_MODE_PRUNED_EMPTY
+				uniform := prunedEmptyHint
 				if _, known := groups[seg.Group]; !known {
-					mode = clusteringpb.VectorQueryClusterHint_HINT_MODE_UNCONSTRAINED_FALLBACK
+					uniform = unconstrainedFallbackHint
 				}
-				result[seg.ID] = newUniformSegmentHints(stats.GetVersion(), seg.Group, req.GetFieldId(), seg.Rows, nq, mode)
+				result[seg.ID] = newUniformSegmentHints(stats.GetVersion(), seg.Group, req.GetFieldId(), seg.Rows, nq, uniform)
 			}
 			continue
 		}
@@ -518,21 +567,31 @@ func routeDecodedWithBudget(
 			continue
 		}
 
+		if hasNormalProbeTarget && unmaskedSlots > 0 && binding.Head != nil {
+			headTopK := min(shape.headTopK(), int64(unmaskedSlots))
+			// Guard Head.SearchMasked result buffer allocation (nq * headTopK)
+			// against remaining maxHintEntries budget BEFORE allocating scopeHints.
+			if req.GetNq() > int64(limit-entries)/max(int64(1), headTopK) {
+				return nil
+			}
+		}
+
 		scopeHints := make(map[int64]*clusteringpb.VectorSegmentSearchHints, len(scopeSegs))
 		for _, seg := range scopeSegs {
-			mode := clusteringpb.VectorQueryClusterHint_HINT_MODE_UNCONSTRAINED_FALLBACK
+			uniform := unconstrainedFallbackHint
 			if specialGroups[seg.Group] {
 				// Pure-NULL is_special_group segments unconditionally receive HINT_MODE_PRUNED_EMPTY!
-				mode = clusteringpb.VectorQueryClusterHint_HINT_MODE_PRUNED_EMPTY
+				uniform = prunedEmptyHint
 			} else if unmaskedSlots <= 0 && binding.ViewMCCC != nil {
 				if _, known := groups[seg.Group]; known && !binding.FallbackGroups[seg.Group] {
-					mode = clusteringpb.VectorQueryClusterHint_HINT_MODE_PRUNED_EMPTY
+					uniform = prunedEmptyHint
 				}
 			}
-			scopeHints[seg.ID] = newUniformSegmentHints(stats.GetVersion(), seg.Group, req.GetFieldId(), seg.Rows, nq, mode)
+			scopeHints[seg.ID] = newUniformSegmentHints(stats.GetVersion(), seg.Group, req.GetFieldId(), seg.Rows, nq, uniform)
 		}
 
 		if !hasNormalProbeTarget || unmaskedSlots <= 0 || binding.Head == nil {
+			usedSlots += scopeSlots
 			for id, h := range scopeHints {
 				result[id] = h
 			}
@@ -540,12 +599,6 @@ func routeDecodedWithBudget(
 		}
 
 		headTopK := min(shape.headTopK(), int64(unmaskedSlots))
-		effectiveProbe := headTopK
-		// Guard Head.SearchMasked result buffer allocation (nq * effectiveProbe)
-		// against remaining maxHintEntries budget without int64 multiplication overflow.
-		if req.GetNq() > int64(limit-entries)/max(int64(1), effectiveProbe) {
-			return nil
-		}
 
 		compacted := decoded.getCompactedQueries(stats.GetDataType(), shape.metric == "COSINE")
 		compactTensor := compacted.compactTensor
@@ -569,6 +622,7 @@ func routeDecodedWithBudget(
 		if len(validOrigIndices) > 0 && !searchOK {
 			// HeadIndex search error: fail open for normal segments, still keep special-group PRUNED_EMPTY if present.
 			if hasSpecialSeg {
+				usedSlots += scopeSlots
 				for id, h := range scopeHints {
 					result[id] = h
 				}
@@ -653,21 +707,15 @@ func routeDecodedWithBudget(
 			for _, seg := range scopeSegs {
 				gid := seg.Group
 				if specialGroups[gid] {
-					scopeHints[seg.ID].Queries[origQ] = &clusteringpb.VectorQueryClusterHint{
-						Mode: clusteringpb.VectorQueryClusterHint_HINT_MODE_PRUNED_EMPTY,
-					}
+					scopeHints[seg.ID].Queries[origQ] = prunedEmptyHint
 					continue
 				}
 				if binding.FallbackGroups[gid] {
-					scopeHints[seg.ID].Queries[origQ] = &clusteringpb.VectorQueryClusterHint{
-						Mode: clusteringpb.VectorQueryClusterHint_HINT_MODE_UNCONSTRAINED_FALLBACK,
-					}
+					scopeHints[seg.ID].Queries[origQ] = unconstrainedFallbackHint
 					continue
 				}
 				if _, known := groups[gid]; !known {
-					scopeHints[seg.ID].Queries[origQ] = &clusteringpb.VectorQueryClusterHint{
-						Mode: clusteringpb.VectorQueryClusterHint_HINT_MODE_UNCONSTRAINED_FALLBACK,
-					}
+					scopeHints[seg.ID].Queries[origQ] = unconstrainedFallbackHint
 					continue
 				}
 
@@ -675,9 +723,7 @@ func routeDecodedWithBudget(
 				if len(groupHits) == 0 {
 					// Group not hit by Head Top-K -> unconditionally PRUNED_EMPTY regardless
 					// of SegmentMCCC or vector index presence.
-					scopeHints[seg.ID].Queries[origQ] = &clusteringpb.VectorQueryClusterHint{
-						Mode: clusteringpb.VectorQueryClusterHint_HINT_MODE_PRUNED_EMPTY,
-					}
+					scopeHints[seg.ID].Queries[origQ] = prunedEmptyHint
 					continue
 				}
 
@@ -712,14 +758,9 @@ func routeDecodedWithBudget(
 					// search at minimal scope (UNCONSTRAINED_FALLBACK carrying MinimalK) so Knowhere
 					// ClusterLayout never fast-exits on empty entry_points while recall across same-group
 					// fragments is preserved.
-					scopeHints[seg.ID].Queries[origQ] = &clusteringpb.VectorQueryClusterHint{
-						Mode:     clusteringpb.VectorQueryClusterHint_HINT_MODE_UNCONSTRAINED_FALLBACK,
-						MinimalK: max(int32(1), minimalK),
-					}
+					scopeHints[seg.ID].Queries[origQ] = minimalScopeFallbackHint
 				} else {
-					scopeHints[seg.ID].Queries[origQ] = &clusteringpb.VectorQueryClusterHint{
-						Mode: clusteringpb.VectorQueryClusterHint_HINT_MODE_PRUNED_EMPTY,
-					}
+					scopeHints[seg.ID].Queries[origQ] = prunedEmptyHint
 				}
 			}
 			if budgetExceeded {
@@ -732,6 +773,7 @@ func routeDecodedWithBudget(
 		}
 		if routedAnyQuery || hasSpecialSeg {
 			entries += scopeEntries
+			usedSlots += scopeSlots
 			for id, h := range scopeHints {
 				result[id] = h
 			}
@@ -740,6 +782,7 @@ func routeDecodedWithBudget(
 
 	if len(result) > 0 {
 		*remainingBudget = max(0, limit-entries)
+		*remainingSlots = max(0, slotLimit-usedSlots)
 	}
 	return result
 }

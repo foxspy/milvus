@@ -56,9 +56,7 @@ TryReserveBuild(knowhere::Index<knowhere::IndexNode>& native_index,
         dataset->Set(knowhere::meta::EMB_LIST_COUNT,
                      shape.embedding_list_count);
     }
-    if (shape.has_cluster_data &&
-        CanBuildClusterLayout(native_index.Node(),
-                              shape.embedding_list_count > 0)) {
+    if (shape.has_cluster_data && shape.embedding_list_count == 0) {
         dataset->SetClusterData(knowhere::ClusterData{});
     }
     auto result = native_index.TryReserveBuild(dataset, config);
@@ -72,12 +70,9 @@ TryReserveBuild(knowhere::Index<knowhere::IndexNode>& native_index,
 
 inline BuilderInputSpec
 DeriveInputSpec(const Config& build_params,
-                const knowhere::Index<knowhere::IndexNode>& native_index,
-                bool embedding_list = false) {
+                const knowhere::Index<knowhere::IndexNode>& native_index) {
     BuilderInputSpec spec;
     spec.use_memory = native_index.GetBuildInputOptions().use_memory;
-    spec.use_cluster_data =
-        CanBuildClusterLayout(native_index.Node(), embedding_list);
     const auto opt_fields =
         GetValueFromConfig<OptFieldT>(build_params, VEC_OPT_FIELDS);
     const auto partition_isolation =

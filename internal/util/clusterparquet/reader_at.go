@@ -19,13 +19,13 @@ package clusterparquet
 import (
 	"bytes"
 	"context"
-	"errors"
-	"fmt"
 	"io"
 	"sync"
 
 	"github.com/apache/arrow/go/v17/parquet"
 	"github.com/apache/arrow/go/v17/parquet/metadata"
+	"github.com/cockroachdb/errors"
+
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -149,14 +149,14 @@ func wrapParquetReadError(ctx context.Context, tp transportErrProvider, err erro
 		if errors.Is(te.err, context.Canceled) || errors.Is(te.err, context.DeadlineExceeded) {
 			return te.err
 		}
-		return fmt.Errorf("%s: %w", msg, te.err)
+		return merr.Wrap(te.err, msg)
 	}
 	if tp != nil {
 		if tErr := tp.transportError(); tErr != nil {
 			if errors.Is(tErr, context.Canceled) || errors.Is(tErr, context.DeadlineExceeded) {
 				return tErr
 			}
-			return fmt.Errorf("%s: %w", msg, tErr)
+			return merr.Wrap(tErr, msg)
 		}
 	}
 	if ctx != nil {

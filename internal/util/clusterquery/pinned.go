@@ -150,6 +150,7 @@ func RoutePinnedView(
 		return 0, fallbackScopes, false
 	}
 	remainingBudget := maxHintEntries
+	remainingSlots := maxHintSlots
 	for _, partID := range partOrder {
 		segs := visibleByPart[partID]
 		b := pinned.Partitions[partID]
@@ -160,7 +161,7 @@ func RoutePinnedView(
 			b.Snapshot.GetScope().GetFieldId() != req.GetFieldId() {
 			continue
 		}
-		hints := routeDecodedWithBudget(ctx, decoded, []*Binding{b}, segs, &remainingBudget)
+		hints := routeDecodedWithSlotsAndBudget(ctx, decoded, []*Binding{b}, segs, &remainingBudget, &remainingSlots)
 		applied := false
 		for id, h := range hints {
 			worker := owners[id]

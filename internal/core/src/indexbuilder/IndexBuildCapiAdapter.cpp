@@ -367,10 +367,10 @@ AdaptBuildIndexInfo(const proto::indexcgo::BuildIndexInfo& info,
     if (params.contains(kExpectedClusterGroupIdParamKey)) {
         const auto& raw_group = params.at(kExpectedClusterGroupIdParamKey);
         if (!info.vector_cluster_log_files().empty()) {
-            expected_cluster_group_id = index::ParseInt64Param(
-                raw_group,
-                kExpectedClusterGroupIdParamKey,
-                "cluster stats expected group id");
+            expected_cluster_group_id =
+                index::ParseInt64Param(raw_group,
+                                       kExpectedClusterGroupIdParamKey,
+                                       "cluster stats expected group id");
             if (expected_cluster_group_id <= 0) {
                 ThrowInfo(DataFormatBroken,
                           "expected positive cluster group id, got {}",

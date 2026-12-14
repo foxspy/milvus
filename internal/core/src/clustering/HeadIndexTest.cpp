@@ -187,7 +187,10 @@ TEST(ClusterHeadIndex, OrdinaryKnowhereIndexTypeAndSingleCentroidFlatOverride) {
         2,
         nullptr,
         reinterpret_cast<uintptr_t>(&collected),
-        +[](uintptr_t user, const char* name, const uint8_t* data, uint64_t size) -> int {
+        +[](uintptr_t user,
+            const char* name,
+            const uint8_t* data,
+            uint64_t size) -> int {
             auto* out = reinterpret_cast<Collected*>(user);
             out->names.emplace_back(name);
             out->datas.emplace_back(data, data + size);

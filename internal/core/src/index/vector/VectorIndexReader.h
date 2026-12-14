@@ -91,8 +91,7 @@ class VectorIndex final : public IIndex,
     std::optional<knowhere::Json> growing_search_defaults_;
 };
 
-class VectorIndexReader final : public IIndexReaderBase,
-                                public IVectorReader {
+class VectorIndexReader final : public IIndexReaderBase, public IVectorReader {
  public:
     // Nullable row mapping lives inside the engine's knowhere IdMap (#50524):
     // bitsets and result ids stay in the segment's logical row space and the
@@ -155,9 +154,6 @@ class VectorIndexReader final : public IIndexReaderBase,
 
     IndexType
     KnowhereIndexType() const override;
-
-    bool
-    HasClusterSearchLayout(int64_t rows) const override;
 
     bool
     MatchesClusterExpectedRows(int64_t rows) const override;

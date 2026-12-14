@@ -154,11 +154,11 @@ type Meta struct {
 	//   - supersededSegmentToGroup: superseded (parent)      -> groupID
 	//   - segmentChangeSuccessors: predecessor groupID -> number of persisted
 	//     successor groups; a predecessor cannot be deleted while this is nonzero.
-	segmentChangeGroups      map[int64]*model.SegmentChangeGroup
-	stagedSegmentToGroup     map[int64]int64
-	supersededSegmentToGroup map[int64]int64
+	segmentChangeGroups       map[int64]*model.SegmentChangeGroup
+	stagedSegmentToGroup      map[int64]int64
+	supersededSegmentToGroup  map[int64]int64
 	unpublishedSegmentToGroup map[int64]int64
-	segmentChangeSuccessors  map[int64]int
+	segmentChangeSuccessors   map[int64]int
 	groupNotifications        groupNotificationQueue
 
 	specialGroupsMu           sync.RWMutex

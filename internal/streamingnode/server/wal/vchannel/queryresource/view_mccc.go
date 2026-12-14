@@ -768,7 +768,7 @@ func (m *clusterViewModule) releaseEpoch(ep *clusterEpochState) {
 func (*clusterViewModule) ApplyLiveEvent(context.Context, walview.VChannelResourceEvent) error {
 	return nil
 }
-func (*clusterViewModule) Advance(qviews.DataVersion)                                    {}
+func (*clusterViewModule) Advance(qviews.DataVersion) {}
 
 func (m *clusterViewModule) syncFallbackGaugeLocked(nodeID string) {
 	var newCount int

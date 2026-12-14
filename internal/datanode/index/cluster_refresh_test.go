@@ -521,4 +521,92 @@ func TestClusterRefreshGen2Regressions(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, readAny)
 	require.Equal(t, []any{int64(1), int64(2), int64(3), int64(4)}, liveVals)
+
+	// 9. Bounded scalar split reservoir: 80,000 live scalar rows must be reservoir-sampled down to <= refreshScalarSplitMaxSamples.
+	segLargeScalar := writeTestScalarSegment(t, ctx, cm, cfg, storage.StorageV2, 10, 20, 704, defSchema, 101, 50, 80000, func(r int) any {
+		return int64(r + 1)
+	})
+	cappedVals, readAnyLarge, err := boolTask.readLiveScalarValues(ctx, []*datapb.CompactionSegmentBinlogs{segLargeScalar}, defSchema, defSchema.Fields[2], defSchema.Fields[3], nil, 0, time.Now())
+	require.NoError(t, err)
+	require.True(t, readAnyLarge)
+	require.Equal(t, refreshScalarSplitMaxSamples, len(cappedVals))
+}
+
+func TestClusterRefreshBoundedVectorSplitAndV1V2SelectiveStridedSampling(t *testing.T) {
+	paramtable.Init()
+	ctx := context.Background()
+	root := t.TempDir()
+	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: root}
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(root))
+
+	schema := &schemapb.CollectionSchema{
+		Name: "vec_sample_coll",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: common.RowIDField, Name: common.RowIDFieldName, DataType: schemapb.DataType_Int64},
+			{FieldID: common.TimeStampField, Name: common.TimeStampFieldName, DataType: schemapb.DataType_Int64},
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{
+				FieldID:         101,
+				Name:            "vec",
+				DataType:        schemapb.DataType_FloatVector,
+				IsClusteringKey: true,
+				TypeParams:      []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "2"}},
+			},
+		},
+	}
+
+	writeVecSeg := func(ver int64, segID int64, numRows int) *datapb.CompactionSegmentBinlogs {
+		seg := writeTestScalarSegment(t, ctx, cm, cfg, ver, 10, 20, segID, schema, 101, 4096, numRows, func(r int) any {
+			return []float32{float32(r), 1.0}
+		})
+		cids := make([]int32, numRows)
+		for r := range cids {
+			cids[r] = int32((r % 2) + 1)
+		}
+		mclvPath := metautil.BuildVectorClusterLogPath(root, 10, 20, segID, 101, segID*10000+999)
+		mclvBlob, err := clusterparquet.MarshalMCLVParquet(50, cids)
+		require.NoError(t, err)
+		require.NoError(t, cm.Write(ctx, mclvPath, mclvBlob))
+
+		seg.ClusterGroupId = 50
+		seg.CommitTimestamp = 1000
+		seg.VectorClusterLogs = []*datapb.FieldBinlog{{
+			FieldID: 101,
+			Binlogs: []*datapb.Binlog{{LogID: segID*10000 + 999, LogPath: mclvPath, EntriesNum: int64(numRows)}},
+		}}
+		return seg
+	}
+
+	task := NewClusterRefreshTask(
+		ctx, func() {},
+		&workerpb.ClusterRefreshRequest{TaskId: 91, StorageConfig: cfg},
+		cm, NewTaskManager(ctx), &ClusterRefreshTaskInfo{}, nil,
+		taskcommon.Resource{Memory: minRefreshSplitSampleBudgetBytes},
+	)
+
+	// 1. Both StorageV1 and StorageV2 selective strided 16-row sampling (< 50% of 20,000 rows) return 16 aligned vectors & CIDs.
+	for _, ver := range []int64{storage.StorageV1, storage.StorageV2} {
+		seg := writeVecSeg(ver, 800+ver, 20000)
+		var qb []byte
+		var oldCIDs []int32
+		got, err := task.sampleSingleGroupSegmentStrided(
+			ctx, seg, 20000, 16, schema, schema.Fields[2], schema.Fields[3], nil, 0, time.Now(), 8, &qb, &oldCIDs,
+		)
+		require.NoError(t, err)
+		require.Equal(t, 16, got)
+		require.Len(t, qb, 16*8)
+		require.Len(t, oldCIDs, 16)
+	}
+
+	// 2. Vector split reservoir bounds 20,000 matching rows of cid=1 down to <= refreshSplitMaxRowsPerTarget (16,384).
+	segHot := writeVecSeg(storage.StorageV2, 810, 40000) // 20,000 rows have cid=1
+	resMap, readAny, err := task.readSplitTargetRowsViaMCLV(
+		ctx, &refreshMutableState{metricType: "L2", nextVer: 2}, 50,
+		[]clusterutil.CentroidRow{{GroupID: 50, ClusterLocalID: 1}},
+		[]*datapb.CompactionSegmentBinlogs{segHot},
+		schema, schema.Fields[2], schema.Fields[3], nil, 0, time.Now(),
+	)
+	require.NoError(t, err)
+	require.True(t, readAny)
+	require.Equal(t, refreshSplitMaxRowsPerTarget, len(resMap[1]))
 }

@@ -227,9 +227,9 @@ GetAnalyzeClusterInitResult(CAnalyze analyze,
                             const int32_t** group_offsets) {
     SCOPE_CGO_CALL_METRIC();
     try {
-        AssertInfo(analyze && num_centroids && dim && centroids_fp32 &&
-                       group_offsets,
-                   "invalid Analyze cluster init result arguments");
+        AssertInfo(
+            analyze && num_centroids && dim && centroids_fp32 && group_offsets,
+            "invalid Analyze cluster init result arguments");
         const auto* real_analyze =
             reinterpret_cast<const milvus::clustering::KmeansClustering*>(
                 analyze);

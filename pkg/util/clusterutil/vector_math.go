@@ -127,7 +127,7 @@ func TargetCentroidRows(validRows int64, kStar int) float64 {
 // ScaledL2NormFP64 computes ||v||_2 without intermediate overflow or underflow.
 func ScaledL2NormFP64(v []float64) float64 {
 	var scale float64
-	var ssq float64 = 1.0
+	ssq := 1.0
 	for _, x := range v {
 		if x == 0 {
 			continue

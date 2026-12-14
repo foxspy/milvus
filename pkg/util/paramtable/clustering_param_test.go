@@ -28,8 +28,15 @@ func TestClusteringParamDefaults(t *testing.T) {
 	var params ComponentParam
 	params.Init(base)
 
-	// Query & Knowhere routing defaults
-	require.True(t, params.QueryNodeCfg.EnableSegmentPrune.GetAsBool())
+	// Query & Knowhere routing defaults (both code defaults and configs/milvus.yaml)
+	require.False(t, params.QueryNodeCfg.EnableSegmentPrune.GetAsBool())
+	require.True(t, params.QueryNodeCfg.EnableClusterIndexPrune.GetAsBool())
+	yamlBase := NewBaseTable(SkipRemote(true), SkipEnv(true))
+	defer yamlBase.mgr.Close()
+	var yamlParams ComponentParam
+	yamlParams.Init(yamlBase)
+	require.False(t, yamlParams.QueryNodeCfg.EnableSegmentPrune.GetAsBool())
+	require.True(t, yamlParams.QueryNodeCfg.EnableClusterIndexPrune.GetAsBool())
 	require.Equal(t, "KMEANS", params.KnowhereConfig.ClusterType.GetValue())
 	require.True(t, params.KnowhereConfig.ClusterEnableRouting.GetAsBool())
 	require.Equal(t, 16, params.KnowhereConfig.ClusterQueryHeadTopK.GetAsInt())
@@ -94,16 +101,16 @@ func TestClusteringParamNamespaces(t *testing.T) {
 	cfg := &knowhereConfig{}
 	cfg.init(base)
 	for key, value := range map[string]string{
-		"knowhere.cluster.analyze.max_iter":                           "12",
-		"knowhere.cluster.analyze.random_state":                       "42",
-		"knowhere.cluster.compactionPlan.compaction_max_rows":         "500000",
-		"knowhere.cluster.compactionPlan.compaction_min_rows_ratio":   "0.8",
-		"knowhere.cluster.index.index_type":                           "HNSW",
-		"knowhere.cluster.index.M":                                    "16",
-		"knowhere.cluster.index.efConstruction":                       "200",
-		"knowhere.cluster.index.metric_type":                          "L2",
-		"knowhere.cluster.index.dim":                                  "128",
-		"knowhere.IVF_FLAT.build.nlist":                               "128",
+		"knowhere.cluster.analyze.max_iter":                         "12",
+		"knowhere.cluster.analyze.random_state":                     "42",
+		"knowhere.cluster.compactionPlan.compaction_max_rows":       "500000",
+		"knowhere.cluster.compactionPlan.compaction_min_rows_ratio": "0.8",
+		"knowhere.cluster.index.index_type":                         "HNSW",
+		"knowhere.cluster.index.M":                                  "16",
+		"knowhere.cluster.index.efConstruction":                     "200",
+		"knowhere.cluster.index.metric_type":                        "L2",
+		"knowhere.cluster.index.dim":                                "128",
+		"knowhere.IVF_FLAT.build.nlist":                             "128",
 	} {
 		require.NoError(t, base.Save(key, value))
 	}

@@ -965,7 +965,6 @@ func CalculateClusterIndexCompactionConfig(
 			return 0, 0, 0, err
 		}
 		segmentRows = totalRows
-		err = nil
 	}
 	if maxRows > 0 {
 		segmentRows = min(segmentRows, maxRows)

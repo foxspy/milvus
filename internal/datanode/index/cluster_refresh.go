@@ -19,17 +19,21 @@ package index
 import (
 	"cmp"
 	"context"
-	"errors"
 	"fmt"
 	sio "io"
 	"maps"
 	"math"
 	"slices"
+	"strconv"
 	"sync"
 	"time"
 
 	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/apache/arrow/go/v17/arrow/array"
+	"github.com/apache/arrow/go/v17/arrow/memory"
+	"github.com/apache/arrow/go/v17/parquet/file"
+	"github.com/apache/arrow/go/v17/parquet/pqarrow"
+	"github.com/cockroachdb/errors"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/proto"
 
@@ -61,7 +65,64 @@ const (
 	refreshScoreConcurrency = 8
 	refreshTakeBatchRows    = 16384
 	refreshTakeParallelism  = 4
+
+	defaultRefreshSplitSampleBudgetBytes = 64 * 1024 * 1024
+	minRefreshSplitSampleBudgetBytes     = 16 * 1024 * 1024
+	maxRefreshSplitSampleBudgetBytes     = 128 * 1024 * 1024
+	refreshSplitMinRowsPerTarget         = 256
+	refreshSplitMaxRowsPerTarget         = 16384
+	refreshScalarSplitMinSamples         = 1024
+	refreshScalarSplitMaxSamples         = 65536
 )
+
+// splitMix64RNG is a fast, deterministic 64-bit PRNG for reproducible Algorithm-R reservoir sampling.
+type splitMix64RNG struct {
+	state uint64
+}
+
+func newSplitMix64RNG(seed uint64) splitMix64RNG {
+	if seed == 0 {
+		seed = 0x9e3779b97f4a7c15
+	}
+	return splitMix64RNG{state: seed}
+}
+
+func (r *splitMix64RNG) nextUint64() uint64 {
+	r.state += 0x9e3779b97f4a7c15
+	z := r.state
+	z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+	z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+	return z ^ (z >> 31)
+}
+
+func (r *splitMix64RNG) int63n(n int64) int64 {
+	if n <= 1 {
+		return 0
+	}
+	un := uint64(n)
+	limit := ^uint64(0) - (^uint64(0) % un)
+	for {
+		v := r.nextUint64()
+		if v < limit {
+			return int64(v % un)
+		}
+	}
+}
+
+func (t *clusterRefreshTask) splitSampleBudgetBytes() int64 {
+	if t != nil && t.resource.Memory > 0 {
+		scaled := t.resource.Memory / 8
+		return min(int64(maxRefreshSplitSampleBudgetBytes), max(int64(minRefreshSplitSampleBudgetBytes), scaled))
+	}
+	return defaultRefreshSplitSampleBudgetBytes
+}
+
+func scalarSampleValueBytes(v any) int64 {
+	if s, ok := v.(string); ok {
+		return int64(len(s)) + 32
+	}
+	return 24
+}
 
 var _ Task = (*clusterRefreshTask)(nil)
 
@@ -206,11 +267,11 @@ func resolveTTLField(schema *schemapb.CollectionSchema) *schemapb.FieldSchema {
 
 // refreshMutableState holds the in-memory evolution state across Steps 1..4 of ClusterStatsRefresh.
 type refreshMutableState struct {
-	isVector     bool
-	dtype        schemapb.DataType
-	metricType   string
-	dim          int64
-	version      int64
+	isVector        bool
+	dtype           schemapb.DataType
+	metricType      string
+	dim             int64
+	version         int64
 	nextVer         int64
 	nextVer32       int32
 	nextSplitGID    int64
@@ -732,10 +793,10 @@ func (t *clusterRefreshTask) runRefreshStep1Accumulate(
 		deltaPaths := t.resolveSealedDeltaPaths(root, scope)
 		if len(deltaPaths) > 0 {
 			state.addOp("accumulate")
-			err := clusterparquet.StreamDeltaParquetFilesBounded(
+			err := clusterparquet.StreamDeltaParquetReadersBounded(
 				ctx,
 				deltaPaths,
-				t.cm.Read,
+				clusterparquet.NewChunkManagerDeltaReaderOpener(t.cm),
 				state.metricType,
 				state.dim,
 				clusterparquet.DefaultDeltaReaderConcurrency,
@@ -1175,7 +1236,7 @@ func (t *clusterRefreshTask) runRefreshStep3Balance(
 				splitAny = true
 			}
 			// Release sampled buffers immediately after clustering this group.
-			samplesMap = nil
+			clear(samplesMap)
 			if splitAny {
 				state.centroids = append(state.centroids, newChildren...)
 				state.addOp("split_c")
@@ -1322,7 +1383,7 @@ func (t *clusterRefreshTask) splitVectorGroupBalanced(
 	pool := preSplitHotspotCentroidsRestoreWeights(
 		writable, samplesByCID, dimInt, targetCap, m, state.metricType, uint64(state.nextVer)^uint64(gid),
 	)
-	samplesByCID = nil
+	clear(samplesByCID)
 	if len(pool) < 2 {
 		if len(needPreSplit) == 0 || readAnySeg {
 			g.UnsplittableHotkey = true
@@ -1386,7 +1447,18 @@ func (t *clusterRefreshTask) readLiveScalarValues(
 			hasCKDefault = true
 		}
 	}
-	var values []any
+	budgetBytes := t.splitSampleBudgetBytes()
+	maxSamples := min(int(refreshScalarSplitMaxSamples), max(int(refreshScalarSplitMinSamples), int(budgetBytes/64)))
+	seed := uint64(t.req.GetTaskId()) ^ (uint64(ckField.GetFieldID()) * 0x9e3779b97f4a7c15)
+	if len(segs) > 0 && segs[0] != nil {
+		seed ^= uint64(segs[0].GetSegmentID()) * 0xbf58476d1ce4e5b9
+	}
+	rng := newSplitMix64RNG(seed)
+	var (
+		values        []any
+		seenLive      int64
+		retainedBytes int64
+	)
 	readAnySeg := false
 	for _, seg := range segs {
 		if err := ctx.Err(); err != nil {
@@ -1496,7 +1568,21 @@ func (t *clusterRefreshTask) readLiveScalarValues(
 						val, ok = extractArrowScalarValue(ckField.GetDataType(), ckCol, i)
 					}
 					if ok {
-						values = append(values, val)
+						seenLive++
+						vb := scalarSampleValueBytes(val)
+						if len(values) < maxSamples && (len(values) == 0 || retainedBytes+vb <= budgetBytes) {
+							values = append(values, val)
+							retainedBytes += vb
+						} else if len(values) > 0 {
+							slot := rng.int63n(seenLive)
+							if slot < int64(len(values)) {
+								oldBytes := scalarSampleValueBytes(values[slot])
+								if retainedBytes-oldBytes+vb <= budgetBytes || vb <= oldBytes {
+									values[slot] = val
+									retainedBytes += vb - oldBytes
+								}
+							}
+						}
 					}
 				}
 			}
@@ -1824,6 +1910,13 @@ func (t *clusterRefreshTask) readSegmentMCLVMatchIndices(
 		return nil, nil, 0, err
 	}
 	var offset int64
+	rng := newSplitMix64RNG(uint64(seg.GetSegmentID()) ^ (uint64(vecFieldID) * 0x9e3779b97f4a7c15))
+	type matchPair struct {
+		row int64
+		cid int32
+	}
+	perCIDMatches := make(map[int32][]int64, len(effCaps))
+	perCIDSeen := make(map[int32]int64, len(effCaps))
 	for i, p := range paths {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, 0, err
@@ -1840,12 +1933,50 @@ func (t *clusterRefreshTask) readSegmentMCLVMatchIndices(
 			return nil, nil, 0, merr.WrapErrDataIntegrityMsg("MCLV footer group_id %d != segment cluster_group_id %d", gotGroup, seg.GetClusterGroupId())
 		}
 		for j, cid := range cids {
-			if _, want := effCaps[cid]; want {
-				matchRows = append(matchRows, offset+int64(j))
-				matchCIDs = append(matchCIDs, cid)
+			capC, want := effCaps[cid]
+			if !want {
+				continue
+			}
+			// Bound per-segment MCLV match list to 4x reservoir cap (headroom for deletes/nulls)
+			// so hot 10M-row centroids never materialize unbounded offset arrays or Take batches.
+			scanCap := capC
+			if scanCap < math.MaxInt/4 {
+				scanCap = max(capC*4, refreshSplitMinRowsPerTarget*4)
+			}
+			perCIDSeen[cid]++
+			cur := perCIDMatches[cid]
+			if len(cur) < scanCap {
+				perCIDMatches[cid] = append(cur, offset+int64(j))
+			} else if scanCap > 0 {
+				slot := rng.int63n(perCIDSeen[cid])
+				if slot < int64(scanCap) {
+					cur[slot] = offset + int64(j)
+				}
 			}
 		}
 		offset += int64(len(cids))
+	}
+	var totalPairs int
+	for _, list := range perCIDMatches {
+		totalPairs += len(list)
+	}
+	if totalPairs == 0 {
+		return nil, nil, offset, nil
+	}
+	pairs := make([]matchPair, 0, totalPairs)
+	for cid, list := range perCIDMatches {
+		for _, r := range list {
+			pairs = append(pairs, matchPair{row: r, cid: cid})
+		}
+	}
+	slices.SortFunc(pairs, func(a, b matchPair) int {
+		return cmp.Compare(a.row, b.row)
+	})
+	matchRows = make([]int64, len(pairs))
+	matchCIDs = make([]int32, len(pairs))
+	for i, mp := range pairs {
+		matchRows[i] = mp.row
+		matchCIDs[i] = mp.cid
 	}
 	return matchRows, matchCIDs, offset, nil
 }
@@ -1886,19 +2017,34 @@ func (t *clusterRefreshTask) readSplitTargetRowsViaMCLV(
 		return nil, false, nil
 	}
 	dimInt := int(stateDimOr1(vecField))
+	budgetBytes := t.splitSampleBudgetBytes()
+	perVecRetainedBytes := max(int64(1), int64(dimInt)*4+24)
+	perTargetCap := min(
+		int(refreshSplitMaxRowsPerTarget),
+		max(int(refreshSplitMinRowsPerTarget), int(budgetBytes/(int64(len(targets))*perVecRetainedBytes))),
+	)
 	effCaps := make(map[int32]int, len(targets))
 	for _, c := range targets {
-		effCaps[c.ClusterLocalID] = math.MaxInt
+		effCaps[c.ClusterLocalID] = perTargetCap
 	}
 	isCosine := state != nil && state.metricType == "COSINE"
 	reservoirs := make(map[int32][][]float32, len(effCaps))
+	seenLive := make(map[int32]int64, len(effCaps))
+	var seedVer uint64
+	if state != nil {
+		seedVer = uint64(state.nextVer)
+	}
+	rng := newSplitMix64RNG((seedVer * 0x9e3779b97f4a7c15) ^ uint64(gid))
+	scratchDecoded := make([]float32, dimInt)
 	vecByteWidth := dimInt * clusterutil.VectorElementBytes(vecField.GetDataType())
 	storageCfg := t.req.GetStorageConfig()
 	readAnySeg := false
 
-	acceptRow := func(cid int32, _ int, rawVec []byte) error {
-		decoded := make([]float32, dimInt)
-		zeroNorm, dErr := clusterutil.DecodeRawVectorToFloat32(rawVec, vecField.GetDataType(), dimInt, decoded)
+	acceptRow := func(cid int32, capC int, rawVec []byte) error {
+		if capC <= 0 {
+			return nil
+		}
+		zeroNorm, dErr := clusterutil.DecodeRawVectorToFloat32(rawVec, vecField.GetDataType(), dimInt, scratchDecoded)
 		if dErr != nil {
 			return dErr
 		}
@@ -1906,7 +2052,18 @@ func (t *clusterRefreshTask) readSplitTargetRowsViaMCLV(
 		if isCosine && zeroNorm {
 			return nil
 		}
-		reservoirs[cid] = append(reservoirs[cid], decoded)
+		seenLive[cid]++
+		cur := reservoirs[cid]
+		if len(cur) < capC {
+			owned := make([]float32, dimInt)
+			copy(owned, scratchDecoded)
+			reservoirs[cid] = append(cur, owned)
+			return nil
+		}
+		slot := rng.int63n(seenLive[cid])
+		if slot < int64(capC) {
+			copy(cur[slot], scratchDecoded)
+		}
 		return nil
 	}
 
@@ -2581,8 +2738,8 @@ func (t *clusterRefreshTask) sampleSingleGroupSegmentStrided(
 	}
 	storageCfg := t.req.GetStorageConfig()
 
-	// Sparse StorageV3 Loon Take path when want < 50% of segment rows so large segments never stream all vector chunks.
-	if seg.GetStorageVersion() == storage.StorageV3 && seg.GetManifest() != "" && segRows > 0 && int64(want)*2 < segRows {
+	// Sparse selective sampling path when want < 50% of segment rows so large V1/V2/V3 segments never stream all vector blocks/row-groups.
+	if segRows > 0 && int64(want)*2 < segRows {
 		root := storageCfg.GetRootPath()
 		paths, rows, err := packed.NewStatsResolver(seg.GetManifest(), storageCfg).
 			WithVectorClusterLogs(seg.GetVectorClusterLogs()).
@@ -2636,99 +2793,125 @@ func (t *clusterRefreshTask) sampleSingleGroupSegmentStrided(
 			}
 		}
 		readSchema := buildProjectedReadSchema(schema, neededFields)
-		takeOpts := t.appendPluginContextOpt([]storage.RwOption{
-			storage.WithCollectionID(seg.GetCollectionID()),
-			storage.WithVersion(seg.GetStorageVersion()),
-			storage.WithStorageConfig(storageCfg),
-		})
-		takeReader, tErr := storage.NewManifestTakeReader(ctx, seg.GetManifest(), readSchema, takeOpts...)
-		if tErr == nil {
-			got := 0
-			takeErr := func() error {
-				defer takeReader.Close()
-				stride := max(int64(1), totalMCLVRows/int64(want))
-				maxPhases := int(min(stride, int64(4)))
-				for phase := 0; phase < maxPhases && got < want; phase++ {
-					need := want - got
-					candRows := make([]int64, 0, need)
-					for idx := int64(phase); idx < totalMCLVRows && len(candRows) < need; idx += stride {
-						candRows = append(candRows, idx)
-					}
-					if len(candRows) == 0 {
-						break
-					}
-					for start := 0; start < len(candRows) && got < want; start += refreshTakeBatchRows {
-						if err := ctx.Err(); err != nil {
-							return err
+
+		if seg.GetStorageVersion() == storage.StorageV3 && seg.GetManifest() != "" {
+			takeOpts := t.appendPluginContextOpt([]storage.RwOption{
+				storage.WithCollectionID(seg.GetCollectionID()),
+				storage.WithVersion(seg.GetStorageVersion()),
+				storage.WithStorageConfig(storageCfg),
+			})
+			takeReader, tErr := storage.NewManifestTakeReader(ctx, seg.GetManifest(), readSchema, takeOpts...)
+			if tErr == nil {
+				got := 0
+				takeErr := func() error {
+					defer takeReader.Close()
+					stride := max(int64(1), totalMCLVRows/int64(want))
+					maxPhases := int(min(stride, int64(4)))
+					for phase := 0; phase < maxPhases && got < want; phase++ {
+						need := want - got
+						candRows := make([]int64, 0, need)
+						for idx := int64(phase); idx < totalMCLVRows && len(candRows) < need; idx += stride {
+							candRows = append(candRows, idx)
 						}
-						end := min(len(candRows), start+refreshTakeBatchRows)
-						recs, err := takeReader.Take(candRows[start:end], refreshTakeParallelism)
-						if err != nil {
-							return err
+						if len(candRows) == 0 {
+							break
 						}
-						chunkPos := 0
-						var innerErr error
-						for _, r := range recs {
-							if innerErr == nil && r.Len() > 0 && got < want {
-								vecCol, ok := storage.TryRecordColumn(r, vecField.GetFieldID())
-								if !ok || vecCol == nil {
-									innerErr = merr.WrapErrDataIntegrityMsg("missing vector column on segment %d during 1024-row score sample", seg.GetSegmentID())
-								} else {
-									var pkCol, tsColRaw, ttlCol arrow.Array
-									if needFilter {
-										pkCol, _ = storage.TryRecordColumn(r, pkField.GetFieldID())
-										tsColRaw, _ = storage.TryRecordColumn(r, common.TimeStampField)
-										if ttlField != nil {
-											ttlCol, _ = storage.TryRecordColumn(r, ttlField.GetFieldID())
-										}
-									}
-									for row := 0; row < r.Len() && got < want; row++ {
-										if start+chunkPos >= end {
-											innerErr = merr.WrapErrDataIntegrityMsg("take returned more rows than requested on segment %d", seg.GetSegmentID())
-											break
-										}
-										cid := allCIDs[candRows[start+chunkPos]]
-										chunkPos++
+						for start := 0; start < len(candRows) && got < want; start += refreshTakeBatchRows {
+							if err := ctx.Err(); err != nil {
+								return err
+							}
+							end := min(len(candRows), start+refreshTakeBatchRows)
+							recs, err := takeReader.Take(candRows[start:end], refreshTakeParallelism)
+							if err != nil {
+								return err
+							}
+							chunkPos := 0
+							var innerErr error
+							for _, r := range recs {
+								if innerErr == nil && r.Len() > 0 && got < want {
+									vecCol, ok := storage.TryRecordColumn(r, vecField.GetFieldID())
+									if !ok || vecCol == nil {
+										innerErr = merr.WrapErrDataIntegrityMsg("missing vector column on segment %d during 1024-row score sample", seg.GetSegmentID())
+									} else {
+										var pkCol, tsColRaw, ttlCol arrow.Array
 										if needFilter {
-											filtered, fErr := filteredRow(pkField, pkCol, tsColRaw, ttlCol, entityFilter, row)
-											if fErr != nil {
-												innerErr = fErr
+											pkCol, _ = storage.TryRecordColumn(r, pkField.GetFieldID())
+											tsColRaw, _ = storage.TryRecordColumn(r, common.TimeStampField)
+											if ttlField != nil {
+												ttlCol, _ = storage.TryRecordColumn(r, ttlField.GetFieldID())
+											}
+										}
+										for row := 0; row < r.Len() && got < want; row++ {
+											if start+chunkPos >= end {
+												innerErr = merr.WrapErrDataIntegrityMsg("take returned more rows than requested on segment %d", seg.GetSegmentID())
 												break
 											}
-											if filtered {
+											cid := allCIDs[candRows[start+chunkPos]]
+											chunkPos++
+											if needFilter {
+												filtered, fErr := filteredRow(pkField, pkCol, tsColRaw, ttlCol, entityFilter, row)
+												if fErr != nil {
+													innerErr = fErr
+													break
+												}
+												if filtered {
+													continue
+												}
+											}
+											rawVec, isNull, vErr := extractDenseVectorBytes(vecCol, row, vecByteWidth)
+											if vErr != nil {
+												innerErr = vErr
+												break
+											}
+											if isNull {
 												continue
 											}
+											*queryBytes = append(*queryBytes, rawVec...)
+											*oldCIDs = append(*oldCIDs, cid)
+											got++
 										}
-										rawVec, isNull, vErr := extractDenseVectorBytes(vecCol, row, vecByteWidth)
-										if vErr != nil {
-											innerErr = vErr
-											break
-										}
-										if isNull {
-											continue
-										}
-										*queryBytes = append(*queryBytes, rawVec...)
-										*oldCIDs = append(*oldCIDs, cid)
-										got++
 									}
 								}
+								r.Release()
 							}
-							r.Release()
-						}
-						if innerErr != nil {
-							return innerErr
+							if innerErr != nil {
+								return innerErr
+							}
 						}
 					}
+					return nil
+				}()
+				if takeErr != nil {
+					return 0, takeErr
 				}
-				return nil
-			}()
-			if takeErr != nil {
-				return 0, takeErr
+				return got, nil
 			}
-			return got, nil
-		}
-		if !errors.Is(tErr, merr.ErrServiceUnimplemented) {
-			return 0, tErr
+			if !errors.Is(tErr, merr.ErrServiceUnimplemented) {
+				return 0, tErr
+			}
+		} else if seg.GetManifest() == "" {
+			if seg.GetStorageVersion() == storage.StorageV2 || seg.GetStorageVersion() == storage.StorageV3 {
+				got, handled, v2Err := t.sampleStorageV2RowGroupsStrided(
+					ctx, seg, allCIDs, want, schema, pkField, vecField, ttlField,
+					needFilter, entityFilter, vecByteWidth, queryBytes, oldCIDs,
+				)
+				if v2Err != nil {
+					return 0, v2Err
+				}
+				if handled {
+					return got, nil
+				}
+			}
+			got, handled, bErr := t.sampleBinlogChunksStrided(
+				ctx, seg, allCIDs, want, readSchema, neededFields, pkField, vecField, ttlField,
+				needFilter, entityFilter, vecByteWidth, queryBytes, oldCIDs,
+			)
+			if bErr != nil {
+				return 0, bErr
+			}
+			if handled {
+				return got, nil
+			}
 		}
 	}
 
@@ -3118,4 +3301,600 @@ func filteredRow(
 		expireTs = arr.Value(row)
 	}
 	return entityFilter.Filtered(pk, uint64(tsCol.Value(row)), expireTs), nil
+}
+
+type v2ParquetGroupHandle struct {
+	pf         *file.Reader
+	fr         *pqarrow.FileReader
+	fieldToCol map[int64]int
+}
+
+func (h *v2ParquetGroupHandle) close() {
+	if h != nil && h.pf != nil {
+		_ = h.pf.Close()
+	}
+}
+
+func (t *clusterRefreshTask) openV2ParquetGroupHandle(
+	ctx context.Context,
+	fb *datapb.FieldBinlog,
+	logPath string,
+) (*v2ParquetGroupHandle, error) {
+	sz, err := t.cm.Size(ctx, logPath)
+	if err != nil {
+		return nil, err
+	}
+	if sz <= 0 {
+		return nil, merr.WrapErrDataIntegrityMsg("invalid StorageV2 packed parquet size %d at %q", sz, logPath)
+	}
+	sr, err := clusterparquet.NewSizedReaderAtSeeker(ctx, sz, clusterparquet.NewChunkRangeReadFunc(t.cm, logPath))
+	if err != nil {
+		return nil, err
+	}
+	pf, err := file.NewParquetReader(sr)
+	if err != nil {
+		return nil, err
+	}
+	fr, err := pqarrow.NewFileReader(pf, pqarrow.ArrowReadProperties{BatchSize: 1024}, memory.DefaultAllocator)
+	if err != nil {
+		_ = pf.Close()
+		return nil, err
+	}
+	sc, err := fr.Schema()
+	if err != nil {
+		_ = pf.Close()
+		return nil, err
+	}
+	fieldToCol := make(map[int64]int, sc.NumFields())
+	children := fb.GetChildFields()
+	for colIdx := 0; colIdx < sc.NumFields(); colIdx++ {
+		af := sc.Field(colIdx)
+		var fid int64
+		if metaIdx := af.Metadata.FindKey(packed.ArrowFieldIdMetadataKey); metaIdx >= 0 {
+			if parsed, pErr := strconv.ParseInt(af.Metadata.Values()[metaIdx], 10, 64); pErr == nil {
+				fid = parsed
+			}
+		}
+		if fid == 0 {
+			if parsed, pErr := strconv.ParseInt(af.Name, 10, 64); pErr == nil {
+				fid = parsed
+			}
+		}
+		if fid == 0 && colIdx < len(children) && len(children) == sc.NumFields() {
+			fid = children[colIdx]
+		}
+		if fid == 0 && sc.NumFields() == 1 && fb.GetFieldID() > 0 {
+			fid = fb.GetFieldID()
+		}
+		if fid > 0 || fid == common.RowIDField || fid == common.TimeStampField {
+			if af.Metadata.FindKey(packed.ArrowFieldIdMetadataKey) >= 0 || len(children) == sc.NumFields() || sc.NumFields() == 1 {
+				fieldToCol[fid] = colIdx
+			}
+		}
+	}
+	return &v2ParquetGroupHandle{pf: pf, fr: fr, fieldToCol: fieldToCol}, nil
+}
+
+func readV2ParquetColumnAtSortedOffsets(
+	ctx context.Context,
+	h *v2ParquetGroupHandle,
+	colIdx int,
+	sortedOffsets []int64,
+	visit func(targetIdx int, arr arrow.Array, row int) error,
+) error {
+	if len(sortedOffsets) == 0 {
+		return nil
+	}
+	numRG := h.pf.NumRowGroups()
+	var rgStart int64
+	pos := 0
+	for rg := 0; rg < numRG && pos < len(sortedOffsets); rg++ {
+		rgRows := h.pf.RowGroup(rg).NumRows()
+		rgEnd := rgStart + rgRows
+		if sortedOffsets[pos] >= rgEnd {
+			rgStart = rgEnd
+			continue
+		}
+		endPos := pos
+		for endPos < len(sortedOffsets) && sortedOffsets[endPos] < rgEnd {
+			endPos++
+		}
+		rr, err := h.fr.GetRecordReader(ctx, []int{colIdx}, []int{rg})
+		if err != nil {
+			return err
+		}
+		batchStart := rgStart
+		curPos := pos
+		var visitErr error
+		for curPos < endPos && rr.Next() {
+			rec := rr.Record()
+			n := rec.NumRows()
+			if n <= 0 {
+				continue
+			}
+			batchEnd := batchStart + n
+			col := rec.Column(0)
+			for curPos < endPos && sortedOffsets[curPos] < batchEnd {
+				row := int(sortedOffsets[curPos] - batchStart)
+				if err := visit(curPos, col, row); err != nil {
+					visitErr = err
+					break
+				}
+				curPos++
+			}
+			batchStart = batchEnd
+			if visitErr != nil {
+				break
+			}
+		}
+		rErr := rr.Err()
+		rr.Release()
+		if visitErr != nil {
+			return visitErr
+		}
+		if rErr != nil && !errors.Is(rErr, sio.EOF) {
+			return rErr
+		}
+		if curPos != endPos {
+			return merr.WrapErrDataIntegrityMsg("short StorageV2 row group %d read (%d/%d targets)", rg, curPos-pos, endPos-pos)
+		}
+		pos = endPos
+		rgStart = rgEnd
+	}
+	if pos != len(sortedOffsets) {
+		return merr.WrapErrDataIntegrityMsg("StorageV2 parquet row count shorter than target offset %d", sortedOffsets[pos])
+	}
+	return nil
+}
+
+// sampleStorageV2RowGroupsStrided reads ONLY the Parquet footers and hit RowGroups/columns of plaintext
+// StorageV2 packed segments via SizedReaderAtSeeker HTTP Range requests, avoiding full-segment vector scans.
+func (t *clusterRefreshTask) sampleStorageV2RowGroupsStrided(
+	ctx context.Context,
+	seg *datapb.CompactionSegmentBinlogs,
+	allCIDs []int32,
+	want int,
+	schema *schemapb.CollectionSchema,
+	pkField, vecField, ttlField *schemapb.FieldSchema,
+	needFilter bool,
+	entityFilter compaction.EntityFilter,
+	vecByteWidth int,
+	queryBytes *[]byte,
+	oldCIDs *[]int32,
+) (int, bool, error) {
+	if t.pluginContext != nil || hookutil.GetEzByCollProperties(schema.GetProperties(), seg.GetCollectionID()) != nil {
+		return 0, false, nil
+	}
+	// Struct arrays are irrelevant here since we only project PK, TS, optional TTL, and dense Vec.
+	fbs := slices.Clone(seg.GetFieldBinlogs())
+	if len(fbs) == 0 {
+		return 0, false, nil
+	}
+	slices.SortFunc(fbs, func(a, b *datapb.FieldBinlog) int {
+		return cmp.Compare(a.GetFieldID(), b.GetFieldID())
+	})
+	numChunks := len(fbs[0].GetBinlogs())
+	if numChunks == 0 {
+		return 0, false, nil
+	}
+	for _, fb := range fbs[1:] {
+		if len(fb.GetBinlogs()) != numChunks {
+			return 0, false, nil
+		}
+	}
+
+	totalMCLVRows := int64(len(allCIDs))
+	handles := make([][]*v2ParquetGroupHandle, numChunks)
+	for c := range handles {
+		handles[c] = make([]*v2ParquetGroupHandle, len(fbs))
+	}
+	defer func() {
+		for c := range handles {
+			for g := range handles[c] {
+				handles[c][g].close()
+			}
+		}
+	}()
+	getHandle := func(chunkIdx, groupIdx int) (*v2ParquetGroupHandle, error) {
+		if h := handles[chunkIdx][groupIdx]; h != nil {
+			return h, nil
+		}
+		lp := fbs[groupIdx].GetBinlogs()[chunkIdx].GetLogPath()
+		h, err := t.openV2ParquetGroupHandle(ctx, fbs[groupIdx], lp)
+		if err != nil {
+			return nil, err
+		}
+		handles[chunkIdx][groupIdx] = h
+		return h, nil
+	}
+	findFieldInChunk := func(chunkIdx int, fid int64) (*v2ParquetGroupHandle, int, bool, error) {
+		// Fast-path: check FieldBinlog whose ChildFields or FieldID matches fid first.
+		for pass := 0; pass < 2; pass++ {
+			for gIdx, fb := range fbs {
+				matchMeta := slices.Contains(fb.GetChildFields(), fid) || (len(fb.GetChildFields()) == 0 && fb.GetFieldID() == fid)
+				if (pass == 0) != matchMeta {
+					continue
+				}
+				h, err := getHandle(chunkIdx, gIdx)
+				if err != nil {
+					return nil, 0, false, err
+				}
+				if colIdx, ok := h.fieldToCol[fid]; ok {
+					return h, colIdx, true, nil
+				}
+			}
+		}
+		return nil, 0, false, nil
+	}
+
+	chunkRows := make([]int64, numChunks)
+	var sumRows int64
+	for c := 0; c < numChunks; c++ {
+		n := fbs[0].GetBinlogs()[c].GetEntriesNum()
+		if n <= 0 {
+			if numChunks == 1 {
+				h, err := getHandle(0, 0)
+				if err != nil {
+					return 0, false, nil
+				}
+				n = h.pf.NumRows()
+			} else {
+				h, err := getHandle(c, 0)
+				if err != nil {
+					return 0, false, nil
+				}
+				n = h.pf.NumRows()
+			}
+		}
+		if n <= 0 {
+			return 0, false, nil
+		}
+		chunkRows[c] = n
+		sumRows += n
+	}
+	if sumRows != totalMCLVRows {
+		return 0, false, nil
+	}
+
+	got := 0
+	stride := max(int64(1), totalMCLVRows/int64(want))
+	maxPhases := int(min(stride, int64(4)))
+	for phase := 0; phase < maxPhases && got < want; phase++ {
+		need := want - got
+		candRows := make([]int64, 0, need)
+		for idx := int64(phase); idx < totalMCLVRows && len(candRows) < need; idx += stride {
+			candRows = append(candRows, idx)
+		}
+		if len(candRows) == 0 {
+			break
+		}
+
+		var chunkStart int64
+		pos := 0
+		for c := 0; c < numChunks && pos < len(candRows) && got < want; c++ {
+			chunkEnd := chunkStart + chunkRows[c]
+			if candRows[pos] >= chunkEnd {
+				chunkStart = chunkEnd
+				continue
+			}
+			endPos := pos
+			for endPos < len(candRows) && candRows[endPos] < chunkEnd {
+				endPos++
+			}
+			localOffsets := make([]int64, endPos-pos)
+			for i := range localOffsets {
+				localOffsets[i] = candRows[pos+i] - chunkStart
+			}
+
+			vecH, vecCol, hasVec, err := findFieldInChunk(c, vecField.GetFieldID())
+			if err != nil {
+				return 0, false, err
+			}
+			if !hasVec {
+				return 0, false, nil
+			}
+
+			liveOffsets := localOffsets
+			if needFilter {
+				pkH, pkCol, hasPK, err := findFieldInChunk(c, pkField.GetFieldID())
+				if err != nil {
+					return 0, false, err
+				}
+				tsH, tsCol, hasTS, err := findFieldInChunk(c, common.TimeStampField)
+				if err != nil {
+					return 0, false, err
+				}
+				if !hasPK || !hasTS {
+					return 0, false, nil
+				}
+				pks := make([]any, len(localOffsets))
+				err = readV2ParquetColumnAtSortedOffsets(ctx, pkH, pkCol, localOffsets, func(tIdx int, arr arrow.Array, row int) error {
+					switch pkField.GetDataType() {
+					case schemapb.DataType_Int64:
+						a, ok := arr.(*array.Int64)
+						if !ok {
+							return merr.WrapErrDataIntegrityMsg("unexpected Int64 PK column %T", arr)
+						}
+						pks[tIdx] = a.Value(row)
+					case schemapb.DataType_VarChar, schemapb.DataType_String:
+						switch a := arr.(type) {
+						case *array.String:
+							pks[tIdx] = a.Value(row)
+						case *array.LargeString:
+							pks[tIdx] = a.Value(row)
+						default:
+							return merr.WrapErrDataIntegrityMsg("unexpected string PK column %T", arr)
+						}
+					default:
+						return merr.WrapErrDataIntegrityMsg("unsupported PK type %s", pkField.GetDataType())
+					}
+					return nil
+				})
+				if err != nil {
+					return 0, false, err
+				}
+				tss := make([]uint64, len(localOffsets))
+				err = readV2ParquetColumnAtSortedOffsets(ctx, tsH, tsCol, localOffsets, func(tIdx int, arr arrow.Array, row int) error {
+					a, ok := arr.(*array.Int64)
+					if !ok {
+						return merr.WrapErrDataIntegrityMsg("unexpected timestamp column %T", arr)
+					}
+					tss[tIdx] = uint64(a.Value(row))
+					return nil
+				})
+				if err != nil {
+					return 0, false, err
+				}
+				ttls := make([]int64, len(localOffsets))
+				for i := range ttls {
+					ttls[i] = -1
+				}
+				if ttlField != nil {
+					ttlH, ttlCol, hasTTL, err := findFieldInChunk(c, ttlField.GetFieldID())
+					if err != nil {
+						return 0, false, err
+					}
+					if hasTTL {
+						err = readV2ParquetColumnAtSortedOffsets(ctx, ttlH, ttlCol, localOffsets, func(tIdx int, arr arrow.Array, row int) error {
+							if !arr.IsNull(row) {
+								a, ok := arr.(*array.Int64)
+								if !ok {
+									return merr.WrapErrDataIntegrityMsg("unexpected TTL column %T", arr)
+								}
+								ttls[tIdx] = a.Value(row)
+							}
+							return nil
+						})
+						if err != nil {
+							return 0, false, err
+						}
+					}
+				}
+				liveOffsets = liveOffsets[:0]
+				for i, off := range localOffsets {
+					if !entityFilter.Filtered(pks[i], tss[i], ttls[i]) {
+						liveOffsets = append(liveOffsets, off)
+					}
+				}
+			}
+
+			if len(liveOffsets) > 0 {
+				if len(liveOffsets) > want-got {
+					liveOffsets = liveOffsets[:want-got]
+				}
+				err = readV2ParquetColumnAtSortedOffsets(ctx, vecH, vecCol, liveOffsets, func(tIdx int, arr arrow.Array, row int) error {
+					if got >= want {
+						return nil
+					}
+					rawVec, isNull, vErr := extractDenseVectorBytes(arr, row, vecByteWidth)
+					if vErr != nil {
+						return vErr
+					}
+					if isNull {
+						return nil
+					}
+					*queryBytes = append(*queryBytes, rawVec...)
+					*oldCIDs = append(*oldCIDs, allCIDs[chunkStart+liveOffsets[tIdx]])
+					got++
+					return nil
+				})
+				if err != nil {
+					return 0, false, err
+				}
+			}
+
+			pos = endPos
+			chunkStart = chunkEnd
+		}
+	}
+	return got, true, nil
+}
+
+// sampleBinlogChunksStrided skips untouched binlog shards using per-shard EntriesNum metadata
+// on StorageV1 (and CMEK StorageV2) segments, projecting only neededFields and stopping early
+// once each hit shard's last target offset is consumed.
+func (t *clusterRefreshTask) sampleBinlogChunksStrided(
+	ctx context.Context,
+	seg *datapb.CompactionSegmentBinlogs,
+	allCIDs []int32,
+	want int,
+	readSchema *schemapb.CollectionSchema,
+	neededFields typeutil.UniqueSet,
+	pkField, vecField, ttlField *schemapb.FieldSchema,
+	needFilter bool,
+	entityFilter compaction.EntityFilter,
+	vecByteWidth int,
+	queryBytes *[]byte,
+	oldCIDs *[]int32,
+) (int, bool, error) {
+	fieldBinlogs := seg.GetFieldBinlogs()
+	if seg.GetStorageVersion() == storage.StorageV1 {
+		v1 := make([]*datapb.FieldBinlog, 0, len(fieldBinlogs))
+		for _, fb := range fieldBinlogs {
+			if neededFields.Contain(fb.GetFieldID()) {
+				v1 = append(v1, fb)
+			}
+		}
+		fieldBinlogs = v1
+	}
+	if len(fieldBinlogs) == 0 {
+		return 0, false, nil
+	}
+	numChunks := len(fieldBinlogs[0].GetBinlogs())
+	if numChunks == 0 {
+		return 0, false, nil
+	}
+	for _, fb := range fieldBinlogs[1:] {
+		if len(fb.GetBinlogs()) != numChunks {
+			return 0, false, nil
+		}
+	}
+	totalMCLVRows := int64(len(allCIDs))
+	chunkRows := make([]int64, numChunks)
+	var sumRows int64
+	for c := 0; c < numChunks; c++ {
+		n := fieldBinlogs[0].GetBinlogs()[c].GetEntriesNum()
+		if n <= 0 && numChunks == 1 {
+			n = totalMCLVRows
+		}
+		if n <= 0 {
+			return 0, false, nil
+		}
+		for _, fb := range fieldBinlogs[1:] {
+			if other := fb.GetBinlogs()[c].GetEntriesNum(); other > 0 && other != n {
+				return 0, false, nil
+			}
+		}
+		chunkRows[c] = n
+		sumRows += n
+	}
+	if sumRows != totalMCLVRows {
+		return 0, false, nil
+	}
+
+	opts := t.appendPluginContextOpt([]storage.RwOption{
+		storage.WithDownloader(t.cm.MultiRead),
+		storage.WithCollectionID(seg.GetCollectionID()),
+		storage.WithVersion(seg.GetStorageVersion()),
+		storage.WithStorageConfig(t.req.GetStorageConfig()),
+		storage.WithNeededFields(neededFields),
+	})
+
+	got := 0
+	stride := max(int64(1), totalMCLVRows/int64(want))
+	maxPhases := int(min(stride, int64(4)))
+	for phase := 0; phase < maxPhases && got < want; phase++ {
+		need := want - got
+		candRows := make([]int64, 0, need)
+		for idx := int64(phase); idx < totalMCLVRows && len(candRows) < need; idx += stride {
+			candRows = append(candRows, idx)
+		}
+		if len(candRows) == 0 {
+			break
+		}
+
+		var chunkStart int64
+		pos := 0
+		for c := 0; c < numChunks && pos < len(candRows) && got < want; c++ {
+			chunkEnd := chunkStart + chunkRows[c]
+			if candRows[pos] >= chunkEnd {
+				chunkStart = chunkEnd
+				continue
+			}
+			endPos := pos
+			for endPos < len(candRows) && candRows[endPos] < chunkEnd {
+				endPos++
+			}
+			localOffsets := make([]int64, endPos-pos)
+			for i := range localOffsets {
+				localOffsets[i] = candRows[pos+i] - chunkStart
+			}
+
+			chunkFBs := make([]*datapb.FieldBinlog, len(fieldBinlogs))
+			for i, fb := range fieldBinlogs {
+				cloned := proto.Clone(fb).(*datapb.FieldBinlog)
+				cloned.Binlogs = []*datapb.Binlog{fb.GetBinlogs()[c]}
+				chunkFBs[i] = cloned
+			}
+			reader, err := storage.NewBinlogRecordReader(ctx, chunkFBs, readSchema, opts...)
+			if err != nil {
+				if errors.Is(err, sio.EOF) {
+					pos = endPos
+					chunkStart = chunkEnd
+					continue
+				}
+				return 0, false, err
+			}
+			cErr := func() error {
+				defer reader.Close()
+				var localPos int64
+				targetCursor := 0
+				for targetCursor < len(localOffsets) && got < want {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					r, err := reader.Next()
+					if err != nil {
+						if errors.Is(err, sio.EOF) {
+							break
+						}
+						return err
+					}
+					if r.Len() == 0 {
+						continue
+					}
+					batchEnd := localPos + int64(r.Len())
+					if localOffsets[targetCursor] >= batchEnd {
+						localPos = batchEnd
+						continue
+					}
+					vecCol, ok := storage.TryRecordColumn(r, vecField.GetFieldID())
+					if !ok || vecCol == nil {
+						return merr.WrapErrDataIntegrityMsg("missing vector column on segment %d shard %d", seg.GetSegmentID(), c)
+					}
+					var pkCol, tsColRaw, ttlCol arrow.Array
+					if needFilter {
+						pkCol, _ = storage.TryRecordColumn(r, pkField.GetFieldID())
+						tsColRaw, _ = storage.TryRecordColumn(r, common.TimeStampField)
+						if ttlField != nil {
+							ttlCol, _ = storage.TryRecordColumn(r, ttlField.GetFieldID())
+						}
+					}
+					for targetCursor < len(localOffsets) && localOffsets[targetCursor] < batchEnd && got < want {
+						row := int(localOffsets[targetCursor] - localPos)
+						globalIdx := chunkStart + localOffsets[targetCursor]
+						targetCursor++
+						if needFilter {
+							filtered, fErr := filteredRow(pkField, pkCol, tsColRaw, ttlCol, entityFilter, row)
+							if fErr != nil {
+								return fErr
+							}
+							if filtered {
+								continue
+							}
+						}
+						rawVec, isNull, vErr := extractDenseVectorBytes(vecCol, row, vecByteWidth)
+						if vErr != nil {
+							return vErr
+						}
+						if isNull {
+							continue
+						}
+						*queryBytes = append(*queryBytes, rawVec...)
+						*oldCIDs = append(*oldCIDs, allCIDs[globalIdx])
+						got++
+					}
+					localPos = batchEnd
+				}
+				return nil
+			}()
+			if cErr != nil {
+				return 0, false, cErr
+			}
+
+			pos = endPos
+			chunkStart = chunkEnd
+		}
+	}
+	return got, true, nil
 }

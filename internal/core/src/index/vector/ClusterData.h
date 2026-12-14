@@ -22,14 +22,8 @@
 #include "common/EasyAssert.h"
 #include "common/Types.h"
 #include "knowhere/comp/cluster_data.h"
-#include "knowhere/index/index_node.h"
 
 namespace milvus::index {
-
-inline bool
-CanBuildClusterLayout(const knowhere::IndexNode* node, bool embedding_list) {
-    return !embedding_list && node != nullptr && node->CanBuildClusterLayout();
-}
 
 template <typename T>
 void

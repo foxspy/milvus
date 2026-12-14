@@ -19,7 +19,6 @@ package clusterparquet
 import (
 	"bytes"
 	"context"
-	"errors"
 	"io"
 	"math"
 	"strconv"
@@ -32,6 +31,7 @@ import (
 	"github.com/apache/arrow/go/v17/parquet/compress"
 	"github.com/apache/arrow/go/v17/parquet/file"
 	"github.com/apache/arrow/go/v17/parquet/pqarrow"
+	"github.com/cockroachdb/errors"
 
 	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -97,16 +97,17 @@ func MarshalDeltaParquet(rows []clusterutil.DeltaParquetRow, metricType string, 
 		return nil, err
 	}
 	d := int(dim)
+	var prev clusterutil.DeltaParquetRow
 	for i, r := range rows {
 		if r.GroupID <= 0 || r.ClusterLocalID <= 0 || r.ClusterLocalID == math.MaxInt32 {
 			return nil, merr.WrapErrServiceInternalMsg("invalid delta bucket identity (%d, %d) at row %d", r.GroupID, r.ClusterLocalID, i)
 		}
 		if i > 0 {
-			prev := rows[i-1]
 			if r.GroupID < prev.GroupID || (r.GroupID == prev.GroupID && r.ClusterLocalID <= prev.ClusterLocalID) {
 				return nil, merr.WrapErrServiceInternalMsg("delta parquet rows not strictly sorted by (group_id, cluster_local_id) at row %d", i)
 			}
 		}
+		prev = r
 		if math.IsNaN(r.DeltaNorm) || math.IsInf(r.DeltaNorm, 0) || r.DeltaNorm < 0 {
 			return nil, merr.WrapErrServiceInternalMsg("invalid delta_norm %v at row %d", r.DeltaNorm, i)
 		}
@@ -387,6 +388,34 @@ func StreamDeltaParquetReaderBatches(
 // without loading the entire file into memory.
 type DeltaReaderOpener func(ctx context.Context, path string) (parquet.ReaderAtSeeker, io.Closer, error)
 
+// ChunkManagerRangeReader combines ChunkRangeReader with object Size lookup (satisfied natively by storage.ChunkManager).
+type ChunkManagerRangeReader interface {
+	ChunkRangeReader
+	Size(ctx context.Context, filePath string) (int64, error)
+}
+
+// NewChunkManagerDeltaReaderOpener constructs a bounded-memory DeltaReaderOpener that queries object size on demand
+// via cm.Size and streams Parquet pages via SizedReaderAtSeeker without buffering whole delta files in memory.
+func NewChunkManagerDeltaReaderOpener(cm ChunkManagerRangeReader) DeltaReaderOpener {
+	return func(ctx context.Context, path string) (parquet.ReaderAtSeeker, io.Closer, error) {
+		if cm == nil {
+			return nil, nil, merr.WrapErrParameterInvalidMsg("nil ChunkManagerRangeReader for %q", path)
+		}
+		sz, err := cm.Size(ctx, path)
+		if err != nil {
+			return nil, nil, err
+		}
+		if sz <= 0 {
+			return nil, nil, merr.WrapErrDataIntegrityMsg("invalid CompactionDelta file size %d for %q", sz, path)
+		}
+		sr, err := NewSizedReaderAtSeeker(ctx, sz, NewChunkRangeReadFunc(cm, path))
+		if err != nil {
+			return nil, nil, err
+		}
+		return sr, io.NopCloser(nil), nil
+	}
+}
+
 // NewSizedDeltaReaderOpener constructs a bounded-memory DeltaReaderOpener over a ChunkRangeReader
 // and pre-known file sizes (zero HEAD/Stat RPCs and zero whole-file []byte buffering).
 func NewSizedDeltaReaderOpener(cm ChunkRangeReader, fileSizes map[string]int64) DeltaReaderOpener {
@@ -477,7 +506,7 @@ func StreamDeltaParquetReadersBounded(
 		hasWorkerAbort = true
 		isSyntheticCancel := !parentCanceled && errors.Is(err, context.Canceled)
 		firstIsSyntheticCancel := !parentCanceled && firstCause != nil && errors.Is(firstCause, context.Canceled)
-		if firstCause == nil || (firstIsSyntheticCancel && !isSyntheticCancel) || (slotIdx < bestSlot && !(isSyntheticCancel && !firstIsSyntheticCancel)) {
+		if firstCause == nil || (firstIsSyntheticCancel && !isSyntheticCancel) || (slotIdx < bestSlot && (!isSyntheticCancel || firstIsSyntheticCancel)) {
 			firstCause = err
 			bestSlot = slotIdx
 		}

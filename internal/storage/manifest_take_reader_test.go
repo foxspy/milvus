@@ -26,6 +26,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
@@ -87,7 +88,8 @@ func TestManifestTakeReader_DefaultsVersionCMEKAndAbsentDefaultField(t *testing.
 	_, _, _, manifest, _ := writer.GetLogs()
 	require.NotEmpty(t, manifest)
 
-	// 1. CMEK pluginContext must return single-wrapped ErrServiceUnimplemented.
+	// 1. CMEK pluginContext or collection ez_id property must return single-wrapped ErrServiceUnimplemented,
+	//    while cluster-wide cipher plugin availability alone must not block unencrypted collections.
 	_, err = NewManifestTakeReader(
 		ctx, manifest, baseSchema,
 		WithStorageConfig(cfg),
@@ -95,6 +97,16 @@ func TestManifestTakeReader_DefaultsVersionCMEKAndAbsentDefaultField(t *testing.
 	)
 	require.ErrorIs(t, err, merr.ErrServiceUnimplemented)
 	require.NotErrorIs(t, err, merr.ErrParameterInvalid)
+
+	ezSchema := &schemapb.CollectionSchema{
+		Name:       baseSchema.GetName(),
+		Fields:     baseSchema.GetFields(),
+		Properties: []*commonpb.KeyValuePair{{Key: common.EncryptionEzIDKey, Value: "17"}},
+	}
+	_, err = NewManifestTakeReader(ctx, manifest, ezSchema, WithStorageConfig(cfg))
+	require.ErrorIs(t, err, merr.ErrServiceUnimplemented)
+
+	hookutil.InitTestCipher()
 
 	// 2. Evolved schema adds a nullable TTL/default Int64 column (102) and nullable no-default Int64 column (103),
 	//    and omits WithVersion(StorageV3) to verify StorageV3 default.

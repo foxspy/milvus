@@ -475,7 +475,7 @@ type commonConfig struct {
 	UsePartitionKeyAsClusteringKey ParamItem `refreshable:"true"`
 	UseVectorAsClusteringKey       ParamItem `refreshable:"true"`
 	// Deprecated: superseded by dataCoord.clusterIndex.*; retained for legacy config compatibility.
-	EnableVectorClusteringKey      ParamItem `refreshable:"true"`
+	EnableVectorClusteringKey ParamItem `refreshable:"true"`
 
 	// GC
 	GCEnabled         ParamItem `refreshable:"false"`
@@ -5027,6 +5027,7 @@ type queryNodeConfig struct {
 
 	MemoryIndexLoadPredictMemoryUsageFactor ParamItem `refreshable:"true"`
 	EnableSegmentPrune                      ParamItem `refreshable:"true"`
+	EnableClusterIndexPrune                 ParamItem `refreshable:"true"`
 	DefaultSegmentFilterRatio               ParamItem `refreshable:"true"`
 	UseStreamComputing                      ParamItem `refreshable:"false"`
 	QueryStreamBatchSize                    ParamItem `refreshable:"false"`
@@ -6808,11 +6809,19 @@ user-task-polling:
 	p.EnableSegmentPrune = ParamItem{
 		Key:          "queryNode.enableSegmentPrune",
 		Version:      "2.3.4",
-		DefaultValue: "true",
-		Doc:          "use cluster stats or legacy partition stats to prune segments in search/query",
+		DefaultValue: "false",
+		Doc:          "use partition stats to prune data in search/query on shard delegator",
 		Export:       true,
 	}
 	p.EnableSegmentPrune.Init(base.mgr)
+	p.EnableClusterIndexPrune = ParamItem{
+		Key:          "queryNode.enableClusterIndexPrune",
+		Version:      "3.1.0",
+		DefaultValue: "true",
+		Doc:          "use published Cluster Index snapshots to prune segments in search/query",
+		Export:       true,
+	}
+	p.EnableClusterIndexPrune.Init(base.mgr)
 	p.DefaultSegmentFilterRatio = ParamItem{
 		Key:          "queryNode.defaultSegmentFilterRatio",
 		Version:      "2.4.0",

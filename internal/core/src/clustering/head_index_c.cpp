@@ -67,13 +67,11 @@ ParseSnapshot(const uint8_t* bytes, uint64_t size) {
                "invalid cluster head snapshot");
     AssertInfo(snapshot.has_vector(), "cluster head requires vector snapshot");
     const auto& vec = snapshot.vector();
-    AssertInfo(
-        vec.dim() > 0 && vec.num_centroids() > 0 &&
-            !vec.metric_type().empty() &&
-            vec.head_index_version() > 0 &&
-            knowhere::Version::VersionSupport(
-                knowhere::Version(vec.head_index_version())),
-        "invalid cluster head shape, metric or version");
+    AssertInfo(vec.dim() > 0 && vec.num_centroids() > 0 &&
+                   !vec.metric_type().empty() && vec.head_index_version() > 0 &&
+                   knowhere::Version::VersionSupport(
+                       knowhere::Version(vec.head_index_version())),
+               "invalid cluster head shape, metric or version");
     return snapshot;
 }
 
@@ -124,11 +122,12 @@ Create(const Snapshot& snapshot) {
                       "cannot create cluster head: {}",
                       index.what());
         }
-        return std::make_unique<Head>(Head{std::move(index.value()),
-                                           std::move(config),
-                                           dtype,
-                                           static_cast<int64_t>(vec.num_centroids()),
-                                           vec.dim()});
+        return std::make_unique<Head>(
+            Head{std::move(index.value()),
+                 std::move(config),
+                 dtype,
+                 static_cast<int64_t>(vec.num_centroids()),
+                 vec.dim()});
     });
 }
 }  // namespace
@@ -151,11 +150,11 @@ BuildClusterHead(const uint8_t* snapshot,
         AssertInfo(writer != nullptr, "missing head file writer");
         OpContext ctx(HeadToken(cancellation_source));
         auto head = Create(ParseSnapshot(snapshot, snapshot_size));
-        AssertInfo(centroids_fp32 != nullptr &&
-                       head->rows <=
-                           std::numeric_limits<int64_t>::max() / head->dim &&
-                       centroid_floats == head->rows * head->dim,
-                   "head centroids do not match snapshot shape");
+        AssertInfo(
+            centroids_fp32 != nullptr &&
+                head->rows <= std::numeric_limits<int64_t>::max() / head->dim &&
+                centroid_floats == head->rows * head->dim,
+            "head centroids do not match snapshot shape");
         auto dataset = WithHeadType(head->dtype, [&]<typename T>() {
             return clustering::BuildTypedCentroidDatasetFromFP32<T>(
                 centroids_fp32, head->rows, head->dim);
@@ -212,11 +211,11 @@ LoadClusterHead(CClusterHead* output,
                    "invalid cluster head file inventory");
         knowhere::BinarySet binary;
         for (size_t i = 0; i < file_count; ++i) {
-            AssertInfo(file_names[i] && file_datas[i] && file_sizes[i] > 0 &&
-                           file_sizes[i] <=
-                               static_cast<uint64_t>(
-                                   std::numeric_limits<int64_t>::max()),
-                       "empty or oversized cluster head file");
+            AssertInfo(
+                file_names[i] && file_datas[i] && file_sizes[i] > 0 &&
+                    file_sizes[i] <= static_cast<uint64_t>(
+                                         std::numeric_limits<int64_t>::max()),
+                "empty or oversized cluster head file");
             std::string name(file_names[i]);
             AssertInfo(!name.empty() && !binary.Contains(name),
                        "invalid or duplicate cluster head file");
@@ -266,10 +265,10 @@ SearchClusterHead(CClusterHead handle,
                    "invalid cluster head query");
         knowhere::BitsetView bitset;
         if (disable_bitset != nullptr || disable_bitset_bits != 0) {
-            AssertInfo(disable_bitset != nullptr &&
-                           disable_bitset_bits ==
-                               static_cast<uint64_t>(head->rows),
-                       "invalid cluster head disable_bitset length");
+            AssertInfo(
+                disable_bitset != nullptr &&
+                    disable_bitset_bits == static_cast<uint64_t>(head->rows),
+                "invalid cluster head disable_bitset length");
             bitset = knowhere::BitsetView(
                 disable_bitset, static_cast<size_t>(disable_bitset_bits));
         }

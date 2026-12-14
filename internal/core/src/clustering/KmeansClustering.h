@@ -49,12 +49,11 @@ uint64_t
 ParseProcMeminfoAvailableBytes(std::istream& meminfo);
 
 uint64_t
-IntersectHostAndCgroupAvailableBytes(
-    uint64_t host_avail_bytes,
-    std::optional<uint64_t> cgroup_v2_max,
-    std::optional<uint64_t> cgroup_v2_current,
-    std::optional<uint64_t> cgroup_v1_limit,
-    std::optional<uint64_t> cgroup_v1_usage);
+IntersectHostAndCgroupAvailableBytes(uint64_t host_avail_bytes,
+                                     std::optional<uint64_t> cgroup_v2_max,
+                                     std::optional<uint64_t> cgroup_v2_current,
+                                     std::optional<uint64_t> cgroup_v1_limit,
+                                     std::optional<uint64_t> cgroup_v1_usage);
 
 AnalyzeMemoryBudgetPlan
 ComputeAnalyzeMemoryBudget(uint64_t mem_budget_bytes,

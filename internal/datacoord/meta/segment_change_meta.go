@@ -1496,8 +1496,11 @@ func (m *Meta) rebuildSegmentChangeSuccessorsLocked() {
 	m.segmentChangeSuccessors = make(map[int64]int)
 	m.unpublishedSegmentToGroup = make(map[int64]int64)
 	for _, group := range m.segmentChangeGroups {
+		if group == nil {
+			continue
+		}
 		m.changeGroupPredecessorReferenceLocked(group.PreviousGroupID, 1)
-		if group != nil && group.State != model.SegmentChangeStateCommitted {
+		if group.State != model.SegmentChangeStateCommitted {
 			for _, id := range group.UnpublishedSegmentIDs() {
 				m.unpublishedSegmentToGroup[id] = group.GroupID
 			}

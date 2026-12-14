@@ -19,6 +19,8 @@ package index
 import (
 	"maps"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
@@ -104,9 +106,9 @@ func buildAnalyzeInfo(req *workerpb.AnalyzeRequest) *clusteringpb.AnalyzeInfo {
 			Nullable: req.GetFieldNullable(),
 		}
 	} else if req.GetFieldNullable() && !field.GetNullable() {
-		cloned := *field
+		cloned := proto.Clone(field).(*schemapb.FieldSchema)
 		cloned.Nullable = true
-		field = &cloned
+		field = cloned
 	}
 
 	info := &clusteringpb.AnalyzeInfo{

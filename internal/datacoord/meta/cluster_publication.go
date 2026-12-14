@@ -350,6 +350,11 @@ func (m *Meta) ReconcilePersistedClusterPublish(
 		if hasLedgerGetter && ledgerErr != nil {
 			m.DeltaLedger().MarkScopeDirtyLocked(scope)
 		}
+		if hasViewCatalog && viewErr != nil {
+			m.DeltaLedger().MarkScopeDirtyLocked(scope)
+			alreadyLanded, conflicted = false, false
+			return
+		}
 
 		if hasViewCatalog && viewErr == nil {
 			var persistedRef *clusteringpb.ClusterSnapshotRef
@@ -415,6 +420,7 @@ func (m *Meta) ReconcilePersistedClusterPublish(
 
 	return alreadyLanded, conflicted
 }
+
 // SegmentDeltalogRows returns the total logical deleted rows attached to seg via L0 deltalogs.
 func SegmentDeltalogRows(seg *SegmentInfo) int64 {
 	if seg == nil {
