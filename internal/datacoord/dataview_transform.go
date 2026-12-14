@@ -133,14 +133,12 @@ func pendingTransformBounds(ctx context.Context, metadata *meta.Meta, imports bu
 	}
 	// Read task pins before Segment metadata: completion first installs the
 	// Segment coverage, so a completed task cannot disappear from both sets.
+	unpublished := metadata.UnpublishedSegmentMembers(ctx, view.GetCollectionId())
 	for _, segment := range metadata.SelectSegments(ctx, meta.WithCollection(view.GetCollectionId())) {
 		if _, ok := selected[segment.GetID()]; ok || segment.GetLevel() == datapb.SegmentLevel_L0 || !meta.IsSegmentHealthy(segment) {
 			continue
 		}
-		if segment.GetIsImporting() {
-			// ImportJob owns the constraint until commit installs the exact
-			// Segment cursor and clears IsImporting. Failed-job leftovers cannot
-			// become visible; they must not block other commits either.
+		if segment.GetIsImporting() || unpublished.Contain(segment.GetID()) {
 			continue
 		}
 		start := meta.SegmentTransformStart(segment)
