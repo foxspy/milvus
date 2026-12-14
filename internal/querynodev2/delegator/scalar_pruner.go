@@ -1,6 +1,8 @@
 package delegator
 
 import (
+	"sort"
+
 	"github.com/bits-and-blooms/bitset"
 	"github.com/cockroachdb/errors"
 
@@ -175,7 +177,12 @@ type TermExpr struct {
 }
 
 func NewTermExpr(values []storage.ScalarFieldValue) *TermExpr {
-	return &TermExpr{vals: values}
+	sorted := make([]storage.ScalarFieldValue, len(values))
+	copy(sorted, values)
+	sort.Slice(sorted, func(i, j int) bool {
+		return sorted[i].LT(sorted[j])
+	})
+	return &TermExpr{vals: sorted}
 }
 
 func (te *TermExpr) Eval(evalCtx *EvalCtx) *bitset.BitSet {
@@ -289,5 +296,8 @@ func ParseTermExpr(exprPb *planpb.TermExpr, parseCtx *ParseContext) (Expr, error
 		}
 		scalarVals = append(scalarVals, innerVal)
 	}
+	sort.Slice(scalarVals, func(i, j int) bool {
+		return scalarVals[i].LT(scalarVals[j])
+	})
 	return NewTermExpr(scalarVals), nil
 }

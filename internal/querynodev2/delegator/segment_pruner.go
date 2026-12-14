@@ -21,6 +21,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/distance"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -31,6 +32,7 @@ import (
 
 type PruneInfo struct {
 	filterRatio float64
+	indexType   string
 }
 
 func PruneSegments(ctx context.Context,
@@ -70,23 +72,48 @@ func PruneSegments(ctx context.Context,
 	pruneType := "scalar"
 	// currently we only prune based on one column
 	if typeutil.IsVectorType(clusteringKeyField.GetDataType()) {
+		// A retrieve, a search on a different vector field, or an exact/unknown
+		// vector index (e.g. FLAT or unindexed) must not apply approximate centroid pruning.
+		if searchReq == nil ||
+			searchReq.GetFieldId() != clusteringKeyField.GetFieldID() ||
+			clusteringKeyField.GetDataType() != schemapb.DataType_FloatVector ||
+			!clusterutil.IsApproximateVectorIndexType(info.indexType) {
+			return
+		}
+		if searchReq.GetMetricType() != distance.L2 &&
+			searchReq.GetMetricType() != distance.IP &&
+			searchReq.GetMetricType() != distance.COSINE {
+			return
+		}
 		// parse searched vectors
 		var vectorsHolder commonpb.PlaceholderGroup
 		err := proto.Unmarshal(searchReq.GetPlaceholderGroup(), &vectorsHolder)
-		if err != nil || len(vectorsHolder.GetPlaceholders()) == 0 {
+		if err != nil || len(vectorsHolder.GetPlaceholders()) != 1 {
 			return
 		}
-		vectorsBytes := vectorsHolder.GetPlaceholders()[0].GetValues()
+		placeholder := vectorsHolder.GetPlaceholders()[0]
+		if placeholder.GetType() != commonpb.PlaceholderType_FloatVector || len(placeholder.GetValues()) == 0 {
+			return
+		}
 		// parse dim
 		dimStr, err := funcutil.GetAttrByKeyFromRepeatedKV(common.DimKey, clusteringKeyField.GetTypeParams())
 		if err != nil {
 			return
 		}
 		dimValue, err := strconv.ParseInt(dimStr, 10, 64)
-		if err != nil {
+		if err != nil || dimValue <= 0 {
 			return
 		}
+		vectorsBytes := placeholder.GetValues()
+		for _, vec := range vectorsBytes {
+			if int64(len(vec)) != dimValue*4 {
+				return
+			}
+		}
 		for _, partStats := range partitionStats {
+			if partStats == nil {
+				continue
+			}
 			FilterSegmentsByVector(partStats, searchReq, vectorsBytes, dimValue, clusteringKeyField, filteredSegments, info.filterRatio)
 		}
 		pruneType = "vector"

@@ -97,3 +97,49 @@ func TestUnsupportedBloomLeavesStayConservative(t *testing.T) {
 
 	require.Empty(t, filteredSegments)
 }
+
+func TestUnorderedTermExprRetainsMatchingSegment(t *testing.T) {
+	const pkFieldID = int64(100)
+
+	// Unordered requery PK term list [100, 5]: segment 1 ([1, 10]) contains 5,
+	// segment 2 ([20, 30]) contains neither, segment 3 ([90, 110]) contains 100.
+	unorderedTerm := &planpb.Expr{Expr: &planpb.Expr_TermExpr{
+		TermExpr: &planpb.TermExpr{
+			ColumnInfo: &planpb.ColumnInfo{
+				FieldId:  pkFieldID,
+				DataType: schemapb.DataType_Int64,
+			},
+			Values: []*planpb.GenericValue{
+				{Val: &planpb.GenericValue_Int64Val{Int64Val: 100}},
+				{Val: &planpb.GenericValue_Int64Val{Int64Val: 5}},
+			},
+		},
+	}}
+	parsed, err := ParseExpr(unorderedTerm, NewParseContext(pkFieldID, schemapb.DataType_Int64))
+	require.NoError(t, err)
+
+	segmentStats := []storage.SegmentStats{
+		*storage.NewSegmentStats([]storage.FieldStats{{
+			FieldID: pkFieldID,
+			Type:    schemapb.DataType_Int64,
+			Min:     storage.NewInt64FieldValue(1),
+			Max:     storage.NewInt64FieldValue(10),
+		}}, 10),
+		*storage.NewSegmentStats([]storage.FieldStats{{
+			FieldID: pkFieldID,
+			Type:    schemapb.DataType_Int64,
+			Min:     storage.NewInt64FieldValue(20),
+			Max:     storage.NewInt64FieldValue(30),
+		}}, 10),
+		*storage.NewSegmentStats([]storage.FieldStats{{
+			FieldID: pkFieldID,
+			Type:    schemapb.DataType_Int64,
+			Min:     storage.NewInt64FieldValue(90),
+			Max:     storage.NewInt64FieldValue(110),
+		}}, 10),
+	}
+	filteredSegments := make(map[UniqueID]struct{})
+	PruneByScalarField(parsed, segmentStats, []UniqueID{1, 2, 3}, filteredSegments)
+
+	require.Equal(t, map[UniqueID]struct{}{2: {}}, filteredSegments)
+}

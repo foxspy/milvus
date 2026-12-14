@@ -511,7 +511,10 @@ func (sd *shardDelegator) search(ctx context.Context, req *querypb.SearchRequest
 			sd.partitionStatsMut.RLock()
 			defer sd.partitionStatsMut.RUnlock()
 			if PruneSegments(ctx, sd.partitionStats, req.GetReq(), nil, sd.collection.Schema(), sealed,
-				PruneInfo{filterRatio: paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()}) {
+				PruneInfo{
+					filterRatio: paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat(),
+					indexType:   sd.collection.GetIndexType(req.GetReq().GetFieldId()),
+				}) {
 				delegatorBits |= execBit(featureusage.FeatureSegmentPrune)
 			}
 		}()
@@ -904,7 +907,7 @@ func (sd *shardDelegator) withQuerySubTasks(ctx context.Context, req *querypb.Qu
 		func() {
 			sd.partitionStatsMut.RLock()
 			defer sd.partitionStatsMut.RUnlock()
-			if PruneSegments(ctx, sd.partitionStats, nil, req.GetReq(), sd.collection.Schema(), sealed, PruneInfo{paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()}) {
+			if PruneSegments(ctx, sd.partitionStats, nil, req.GetReq(), sd.collection.Schema(), sealed, PruneInfo{filterRatio: paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()}) {
 				delegatorBits |= execBit(featureusage.FeatureSegmentPrune)
 			}
 		}()

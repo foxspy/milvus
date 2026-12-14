@@ -36,6 +36,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 type ClusteringCompactionPolicy struct {
@@ -138,8 +139,9 @@ func (policy *ClusteringCompactionPolicy) TriggerOneCollection(ctx context.Conte
 		return nil, 0, nil
 	}
 	clusteringKeyField := clustering.GetClusteringKeyField(collection.Schema)
-	if clusteringKeyField == nil {
-		log.Info(ctx, "the collection has no clustering key, skip tigger clustering compaction")
+	if clusteringKeyField == nil || !typeutil.IsLegacyClusteringKeyType(clusteringKeyField.GetDataType()) ||
+		(typeutil.IsVectorType(clusteringKeyField.GetDataType()) && clusteringKeyField.GetNullable()) {
+		log.Info(ctx, "the collection has no legacy supported clustering key, skip trigger clustering compaction")
 		return nil, 0, nil
 	}
 
