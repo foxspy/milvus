@@ -149,54 +149,6 @@ func (suite *QueryHookSuite) TestOptimizeSearchParam() {
 		suite.verifyQueryInfo(req, 100, false, false, `{"param": 1}`)
 	})
 
-	suite.Run("knowhere_search_defaults", func() {
-		params := paramtable.Get()
-		searchKey := params.KnowhereConfig.IndexParam.KeyPrefix + "TEST_INDEX.search.default_param"
-		params.Save(params.AutoIndexConfig.Enable.Key, "true")
-		params.Save(params.KnowhereConfig.Enable.Key, "true")
-		params.Save(searchKey, "0.5")
-		defer params.Reset(params.AutoIndexConfig.Enable.Key)
-		defer params.Reset(params.KnowhereConfig.Enable.Key)
-		defer params.Remove(searchKey)
-
-		plan := &planpb.PlanNode{
-			Node: &planpb.PlanNode_VectorAnns{
-				VectorAnns: &planpb.VectorANNS{
-					QueryInfo: &planpb.QueryInfo{
-						Topk:         100,
-						SearchParams: `{"request_param":16}`,
-					},
-				},
-			},
-		}
-		bs, err := proto.Marshal(plan)
-		suite.Require().NoError(err)
-
-		for _, isSecondStageSearch := range []bool{false, true} {
-			req, err := OptimizeSearchParams(ctx, &querypb.SearchRequest{
-				Req: &internalpb.SearchRequest{
-					SerializedExprPlan: bs,
-					IsTopkReduce:       true,
-				},
-			}, nil, 2, isSecondStageSearch, func(int64) int64 { return 512 }, "TEST_INDEX")
-			suite.NoError(err)
-			suite.JSONEq(`{"default_param":0.5,"request_param":16}`, suite.getQueryInfo(req).GetSearchParams())
-			suite.False(req.GetReq().GetIsTopkReduce())
-		}
-
-		mockHook := mock_optimizers.NewMockQueryHook(suite.T())
-		mockHook.EXPECT().Run(mock.Anything).Run(func(params map[string]any) {
-			params[common.SearchParamKey] = `{"default_param":0.8,"hook_param":32}`
-		}).Return(nil)
-		req, err := OptimizeSearchParams(ctx, &querypb.SearchRequest{
-			Req: &internalpb.SearchRequest{
-				SerializedExprPlan: bs,
-			},
-		}, mockHook, 2, false, func(int64) int64 { return 512 }, "TEST_INDEX")
-		suite.NoError(err)
-		suite.JSONEq(`{"default_param":0.8,"hook_param":32}`, suite.getQueryInfo(req).GetSearchParams())
-	})
-
 	suite.Run("other_plannode", func() {
 		paramtable.Get().Save(paramtable.Get().AutoIndexConfig.Enable.Key, "true")
 		mockHook := mock_optimizers.NewMockQueryHook(suite.T())

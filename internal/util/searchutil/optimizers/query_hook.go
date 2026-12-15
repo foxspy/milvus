@@ -30,8 +30,6 @@ type QueryHook = extension.QueryHook
 // At this time, we need to set WithFilterKey to false to allow some aggressive optimizations.
 func OptimizeSearchParams(ctx context.Context, req *querypb.SearchRequest, queryHook QueryHook, numSegments int, isSecondStageSearch bool, dimFunc func(fieldID int64) int64, indexType string) (*querypb.SearchRequest, error) {
 	useQueryHook := queryHook != nil && paramtable.Get().AutoIndexConfig.Enable.GetAsBool()
-	useKnowhereDefaults := paramtable.Get().KnowhereConfig.Enable.GetAsBool() &&
-		paramtable.Get().KnowhereConfig.HasIndexParams(indexType, paramtable.SearchStage)
 	if !useQueryHook {
 		req.Req.IsTopkReduce = false
 		req.Req.IsRecallEvaluation = false
@@ -43,7 +41,7 @@ func OptimizeSearchParams(ctx context.Context, req *querypb.SearchRequest, query
 	serializedPlan := req.GetReq().GetSerializedExprPlan()
 	// plan not found
 	if serializedPlan == nil {
-		if !useQueryHook && !useKnowhereDefaults {
+		if !useQueryHook {
 			return req, nil
 		}
 		log.Warn(ctx, "serialized plan not found")
@@ -125,14 +123,6 @@ func OptimizeSearchParams(ctx context.Context, req *querypb.SearchRequest, query
 			}
 		}
 
-		if useKnowhereDefaults {
-			if params == nil {
-				params = map[string]any{common.SearchParamKey: queryInfo.GetSearchParams()}
-			}
-			if err := paramtable.Get().KnowhereConfig.MergeIndexParamsJSON(indexType, paramtable.SearchStage, params); err != nil {
-				return nil, merr.WrapErrParameterInvalidMsg("invalid search params: %s", err.Error())
-			}
-		}
 		if params != nil {
 			queryInfo.SearchParams = params[common.SearchParamKey].(string)
 		}
@@ -141,7 +131,7 @@ func OptimizeSearchParams(ctx context.Context, req *querypb.SearchRequest, query
 		if err != nil {
 			return nil, err
 		}
-		if useQueryHook || useKnowhereDefaults || changed {
+		if useQueryHook || changed {
 			serializedExprPlan, err := proto.Marshal(&plan)
 			if err != nil {
 				log.Warn(ctx, "failed to marshal optimized plan", mlog.Err(err))
