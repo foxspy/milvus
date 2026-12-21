@@ -51,6 +51,16 @@ func TestWrapDecodeErr(t *testing.T) {
 		assert.Equal(t, merr.Code(merr.ErrIoTooManyRequests), merr.Code(got))
 	})
 
+	t.Run("keeps unexpected EOF retryable", func(t *testing.T) {
+		cause := merr.WrapErrIoUnexpectEOF("a.parquet", errors.New("IncompleteBody"))
+		for _, err := range []error{cause, merr.Wrap(cause, "parquet: could not read footer")} {
+			got := WrapDecodeErr(err, "read parquet footer failed")
+			assert.ErrorIs(t, got, merr.ErrIoUnexpectEOF)
+			assert.Equal(t, merr.Code(merr.ErrIoUnexpectEOF), merr.Code(got))
+			assert.True(t, merr.IsRetryableErr(got))
+			assert.False(t, IsTerminalImportV3Err(got))
+		}
+	})
 	t.Run("a real decode failure stays input", func(t *testing.T) {
 		got := WrapDecodeErr(errors.New("parquet: invalid magic"), "read parquet footer failed")
 
@@ -90,6 +100,8 @@ func TestIsTerminalImportV3Err(t *testing.T) {
 		{"loon permanent", packed.ErrLoonPermanent, true},
 		{"typed io failure", merr.WrapErrIoFailed("manifest", errors.New("reset")), true},
 		{"service unavailable", merr.ErrServiceUnavailable, false},
+		{"unexpected EOF", merr.ErrIoUnexpectEOF, false},
+		{"wrapped unexpected EOF", merr.Wrap(merr.ErrIoUnexpectEOF, "read failed"), false},
 		{"service internal", merr.WrapErrServiceInternalMsg("internal"), true},
 		{"storage", merr.WrapErrStorage(errors.New("storage"), "write"), true},
 		{"storage wrapping loon transient", merr.WrapErrStorage(packed.ErrLoonTransient, "write"), false},
