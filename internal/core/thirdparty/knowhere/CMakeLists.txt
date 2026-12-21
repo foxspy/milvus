@@ -14,7 +14,7 @@
 # Update KNOWHERE_VERSION for the first occurrence
 milvus_add_pkg_config("knowhere")
 set_property(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} PROPERTY INCLUDE_DIRECTORIES "")
-set( KNOWHERE_VERSION perf-opt-256d-v2 )
+set( KNOWHERE_VERSION perf-opt-256d-v4 )
 set( GIT_REPOSITORY  "https://github.com/foxspy/knowhere.git")
 
 message(STATUS "Knowhere repo: ${GIT_REPOSITORY}")
