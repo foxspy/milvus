@@ -569,9 +569,23 @@ StringRow(uint32_t stored, size_t count) {
 template <bool kSet>
 void
 WritePosting(TargetBitmap& result, const SortedStringPostingView posting) {
+    const auto count = result.size();
+    size_t i = 0;
+    if (result.is_sparse()) {
+        for (; i < posting.size && result.is_sparse(); ++i) {
+            const auto row = StringRow(PostingRow(posting, i), count);
+            if constexpr (kSet) {
+                result.set(row);
+            } else {
+                result.reset(row);
+            }
+        }
+        if (i == posting.size) {
+            return;
+        }
+    }
     TargetBitmapView rows(result);
-    const auto count = rows.size();
-    for (size_t i = 0; i < posting.size; ++i) {
+    for (; i < posting.size; ++i) {
         const auto row = StringRow(PostingRow(posting, i), count);
         if constexpr (kSet) {
             rows.set(row);
@@ -906,6 +920,9 @@ SortedStorageView<T>::Membership(size_t count,
                            positions, count, validity, ranges);
     }
     // Literal values let SetNumericRow inline to a plain set or reset.
+    if (match) {
+        result.PrepareDistinctExceptions(matched);
+    }
     for (const auto& [lo, hi] : ranges) {
         if (match) {
             for (auto it = begin + lo; it != begin + hi; ++it) {
@@ -1042,6 +1059,9 @@ SortedStorageView<T>::Range(size_t count,
         // Literal values let SetNumericRow inline to a plain set or reset.
         if (equal) {
             TargetBitmap result(count, false);
+            if (positions != nullptr) {
+                result.PrepareDistinctExceptions(matched);
+            }
             for (auto it = first; it != last; ++it) {
                 SetNumericRow(result, static_cast<size_t>(it->idx_), true);
             }
@@ -1153,6 +1173,9 @@ SortedStorageView<T>::SelectPositions(size_t count,
         return result;
     }
     TargetBitmap result(count, false);
+    if (positions != nullptr) {
+        result.PrepareDistinctExceptions(matched);
+    }
     for (auto it = first; it != last; ++it) {
         SetNumericRow(result, static_cast<size_t>(it->idx_), true);
     }
@@ -1637,6 +1660,9 @@ SortedStorageView<std::string_view>::Membership(size_t count,
                 return match ? ScanPositionRanges(positions, count, ranges)
                              : ScanPositionRangesComplement(
                                    positions, count, validity, ranges);
+            }
+            if (match) {
+                result.PrepareDistinctExceptions(rows);
             }
         }
         for (const auto i : matched) {
