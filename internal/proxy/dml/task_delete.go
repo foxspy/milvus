@@ -801,12 +801,17 @@ func getPrimaryKeysFromUnaryRangeExpr(schema *schemapb.CollectionSchema, unaryRa
 
 func getPrimaryKeysFromTermExpr(schema *schemapb.CollectionSchema, termExpr *planpb.Expr_TermExpr) (pks *schemapb.IDs, pkCount int64, err error) {
 	pks = &schemapb.IDs{}
-	pkCount = int64(len(termExpr.TermExpr.Values))
+	pkCount = int64(len(termExpr.TermExpr.Values) + len(termExpr.TermExpr.Int64Values))
 	switch termExpr.TermExpr.ColumnInfo.GetDataType() {
 	case schemapb.DataType_Int64:
-		ids := make([]int64, 0)
-		for _, v := range termExpr.TermExpr.Values {
-			ids = append(ids, v.GetInt64Val())
+		var ids []int64
+		if intVals := termExpr.TermExpr.GetInt64Values(); len(intVals) > 0 && len(termExpr.TermExpr.Values) == 0 {
+			ids = append([]int64(nil), intVals...)
+		} else {
+			ids = make([]int64, 0, len(termExpr.TermExpr.Values))
+			for _, v := range termExpr.TermExpr.Values {
+				ids = append(ids, v.GetInt64Val())
+			}
 		}
 		pks.IdField = &schemapb.IDs_IntId{
 			IntId: &schemapb.LongArray{

@@ -38,6 +38,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "ankerl/unordered_dense.h"
 #include "cachinglayer/Manager.h"
 #include "common/CGoCatch.h"
 #include "common/EasyAssert.h"
@@ -1675,7 +1676,36 @@ struct FastHit {
     int32_t segment;
     int64_t offset;
     int32_t element;
-    milvus::PkType pk;
+    int64_t int_pk;
+    std::string_view str_pk;
+};
+
+struct FastIntKeyHash {
+    using is_avalanching = void;
+    uint64_t
+    operator()(const std::pair<int64_t, int32_t>& k) const noexcept {
+        uint64_t h = ankerl::unordered_dense::hash<int64_t>{}(k.first);
+        if (k.second != 0) {
+            h = ankerl::unordered_dense::hash<uint64_t>{}(
+                h ^ (static_cast<uint64_t>(static_cast<uint32_t>(k.second)) *
+                     0x9e3779b97f4a7c15ULL));
+        }
+        return h;
+    }
+};
+
+struct FastStrKeyHash {
+    using is_avalanching = void;
+    uint64_t
+    operator()(const std::pair<std::string_view, int32_t>& k) const noexcept {
+        uint64_t h = ankerl::unordered_dense::hash<std::string_view>{}(k.first);
+        if (k.second != 0) {
+            h = ankerl::unordered_dense::hash<uint64_t>{}(
+                h ^ (static_cast<uint64_t>(static_cast<uint32_t>(k.second)) *
+                     0x9e3779b97f4a7c15ULL));
+        }
+        return h;
+    }
 };
 
 struct FastQuery {
@@ -1685,9 +1715,11 @@ struct FastQuery {
     std::vector<FastHit> round;
     std::vector<FastHit> winners;
     // A row-level hit uses element zero.
-    std::unordered_set<std::pair<int64_t, int32_t>, folly::Hash> seen_ints;
-    // Views borrow strings in winners, whose storage is reserved up front.
-    std::unordered_set<std::pair<std::string_view, int32_t>, folly::Hash>
+    ankerl::unordered_dense::set<std::pair<int64_t, int32_t>, FastIntKeyHash>
+        seen_ints;
+    // Views borrow stable per-segment slabs allocated in FillFastCandidatePKs.
+    ankerl::unordered_dense::set<std::pair<std::string_view, int32_t>,
+                                 FastStrKeyHash>
         seen_strings;
 };
 
@@ -1715,6 +1747,7 @@ PullFastCandidates(FastQuery& query,
              cursor.segment,
              sr->seg_offsets_[cursor.row],
              sr->element_level_ ? sr->element_indices_[cursor.row] : 0,
+             0,
              {}});
         if (++cursor.row < cursor.end) {
             cursor.score = sr->distances_[cursor.row];
@@ -1724,10 +1757,14 @@ PullFastCandidates(FastQuery& query,
 }
 
 void
-FillFastCandidatePKs(std::vector<FastQuery>& queries,
-                     const std::vector<SearchResult*>& original,
-                     milvus::query::Plan* plan,
-                     milvus::OpContext& op_ctx) {
+FillFastCandidatePKs(
+    std::vector<FastQuery>& queries,
+    const std::vector<SearchResult*>& original,
+    milvus::query::Plan* plan,
+    bool is_string_pk,
+    std::vector<std::vector<std::unique_ptr<std::vector<char>>>>&
+        segment_arenas,
+    milvus::OpContext& op_ctx) {
     std::vector<std::vector<FastHit*>> batches(original.size());
     size_t active_segments = 0;
     size_t rows = 0;
@@ -1742,6 +1779,34 @@ FillFastCandidatePKs(std::vector<FastQuery>& queries,
     auto fill = [&](int32_t index, const std::vector<FastHit*>& hits) {
         milvus::futures::throwIfCancelled(op_ctx.cancellation_token);
         auto* sr = original[index];
+        auto* segment =
+            static_cast<milvus::segcore::SegmentInterface*>(sr->segment_);
+        if (is_string_pk) {
+            if (auto* sealed = dynamic_cast<
+                    const milvus::segcore::ChunkedSegmentSealedImpl*>(
+                    segment)) {
+                std::vector<int64_t> offsets(hits.size());
+                for (size_t i = 0; i < hits.size(); ++i) {
+                    offsets[i] = hits[i]->offset;
+                }
+                auto arena = std::make_unique<std::vector<char>>();
+                std::vector<std::string_view> views(hits.size());
+                if (sealed->FillStringPrimaryKeysIntoArena(
+                        offsets.data(),
+                        hits.size(),
+                        *arena,
+                        views.data(),
+                        sr->search_storage_cost_,
+                        &op_ctx)) {
+                    for (size_t i = 0; i < hits.size(); ++i) {
+                        hits[i]->str_pk = views[i];
+                    }
+                    segment_arenas[index].push_back(std::move(arena));
+                    return;
+                }
+            }
+        }
+
         SearchResult batch;
         batch.segment_ = sr->segment_;
         batch.read_snapshot_ = sr->read_snapshot_;
@@ -1750,15 +1815,34 @@ FillFastCandidatePKs(std::vector<FastQuery>& queries,
         for (auto* hit : hits) {
             batch.seg_offsets_.push_back(hit->offset);
         }
-        auto* segment =
-            static_cast<milvus::segcore::SegmentInterface*>(sr->segment_);
         segment->FillPrimaryKeys(plan, batch, &op_ctx);
         sr->search_storage_cost_.scanned_remote_bytes +=
             batch.search_storage_cost_.scanned_remote_bytes;
         sr->search_storage_cost_.scanned_total_bytes +=
             batch.search_storage_cost_.scanned_total_bytes;
-        for (size_t i = 0; i < hits.size(); ++i) {
-            hits[i]->pk = std::move(batch.primary_keys_[i]);
+        if (is_string_pk) {
+            size_t total_bytes = 0;
+            for (size_t i = 0; i < hits.size(); ++i) {
+                total_bytes +=
+                    std::get<std::string>(batch.primary_keys_[i]).size();
+            }
+            auto arena = std::make_unique<std::vector<char>>();
+            arena->reserve(total_bytes);
+            size_t pos = 0;
+            for (size_t i = 0; i < hits.size(); ++i) {
+                const auto& s = std::get<std::string>(batch.primary_keys_[i]);
+                if (!s.empty()) {
+                    arena->insert(arena->end(), s.data(), s.data() + s.size());
+                }
+                hits[i]->str_pk =
+                    std::string_view(arena->data() + pos, s.size());
+                pos += s.size();
+            }
+            segment_arenas[index].push_back(std::move(arena));
+        } else {
+            for (size_t i = 0; i < hits.size(); ++i) {
+                hits[i]->int_pk = std::get<int64_t>(batch.primary_keys_[i]);
+            }
         }
     };
     if (active_segments <= 1 ||
@@ -1791,24 +1875,32 @@ FillFastCandidatePKs(std::vector<FastQuery>& queries,
 }
 
 void
-SelectFastWinners(FastQuery& query) {
-    const auto less = [](const FastHit& a, const FastHit& b) {
-        return std::tie(a.pk, a.element, a.segment, a.offset) <
-               std::tie(b.pk, b.element, b.segment, b.offset);
+SelectFastWinners(FastQuery& query, bool is_string_pk) {
+    const auto less = [is_string_pk](const FastHit& a, const FastHit& b) {
+        if (is_string_pk) {
+            return std::tie(a.str_pk, a.element, a.segment, a.offset) <
+                   std::tie(b.str_pk, b.element, b.segment, b.offset);
+        }
+        return std::tie(a.int_pk, a.element, a.segment, a.offset) <
+               std::tie(b.int_pk, b.element, b.segment, b.offset);
     };
     const auto append_unique = [&](auto begin, auto end) {
-        for (auto it = begin; it != end && query.winners.size() < query.topk;
-             ++it) {
-            if (auto* pk = std::get_if<std::string>(&it->pk)) {
-                if (!query.seen_strings.contains({*pk, it->element})) {
-                    auto& winner = query.winners.emplace_back(std::move(*it));
-                    query.seen_strings.emplace(std::get<std::string>(winner.pk),
-                                               winner.element);
+        if (is_string_pk) {
+            for (auto it = begin;
+                 it != end && query.winners.size() < query.topk;
+                 ++it) {
+                if (query.seen_strings.emplace(it->str_pk, it->element)
+                        .second) {
+                    query.winners.push_back(*it);
                 }
-            } else if (query.seen_ints
-                           .emplace(std::get<int64_t>(it->pk), it->element)
-                           .second) {
-                query.winners.push_back(std::move(*it));
+            }
+        } else {
+            for (auto it = begin;
+                 it != end && query.winners.size() < query.topk;
+                 ++it) {
+                if (query.seen_ints.emplace(it->int_pk, it->element).second) {
+                    query.winners.push_back(*it);
+                }
             }
         }
     };
@@ -1865,7 +1957,7 @@ PackFastResult(const std::vector<FastQuery>& queries, CFastReduceResult& out) {
         out.total_rows += hits.size();
         if (out.is_string_pk) {
             for (const auto& hit : hits) {
-                out.str_id_data_len += std::get<std::string>(hit.pk).size();
+                out.str_id_data_len += hit.str_pk.size();
             }
         }
     }
@@ -1890,14 +1982,14 @@ PackFastResult(const std::vector<FastQuery>& queries, CFastReduceResult& out) {
         for (const auto& hit : query.winners) {
             out.scores[i] = hit.score;
             if (out.is_string_pk) {
-                const auto& pk = std::get<std::string>(hit.pk);
+                const auto& pk = hit.str_pk;
                 auto offset = out.str_id_offsets[i];
                 if (!pk.empty()) {
                     memcpy(out.str_id_data + offset, pk.data(), pk.size());
                 }
                 out.str_id_offsets[i + 1] = offset + pk.size();
             } else {
-                out.int64_ids[i] = std::get<int64_t>(hit.pk);
+                out.int64_ids[i] = hit.int_pk;
             }
             if (out.element_level) {
                 out.element_indices[i] = hit.element;
@@ -1993,6 +2085,8 @@ ReduceSearchResultsFast(CTraceContext trace,
             &op_ctx);
         helper.PreReduce(false);
         out->all_search_count = helper.GetAllSearchCount();
+        std::vector<std::vector<std::unique_ptr<std::vector<char>>>>
+            segment_arenas(original.size());
         std::vector<FastQuery> queries(nq);
         std::vector<size_t> available(nq);
         // PreReduce preserves the order of surviving pointers but compacts their indices.
@@ -2049,9 +2143,14 @@ ReduceSearchResultsFast(CTraceContext trace,
             if (!pulled) {
                 break;
             }
-            FillFastCandidatePKs(queries, original, plan, op_ctx);
+            FillFastCandidatePKs(queries,
+                                 original,
+                                 plan,
+                                 out->is_string_pk,
+                                 segment_arenas,
+                                 op_ctx);
             for (auto& query : queries) {
-                SelectFastWinners(query);
+                SelectFastWinners(query, out->is_string_pk);
             }
         }
         PackFastResult(queries, *out);

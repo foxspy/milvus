@@ -191,6 +191,14 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                     SearchResult& results,
                     milvus::OpContext* op_ctx = nullptr) const override;
 
+    bool
+    FillStringPrimaryKeysIntoArena(const int64_t* seg_offsets,
+                                   size_t size,
+                                   std::vector<char>& arena,
+                                   std::string_view* out_views,
+                                   StorageCost& storage_cost,
+                                   milvus::OpContext* op_ctx = nullptr) const;
+
     void
     AddFieldDataInfoForSealed(
         const LoadFieldDataInfo& field_data_info) override;

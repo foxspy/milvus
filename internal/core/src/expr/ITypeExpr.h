@@ -589,6 +589,8 @@ class LogicalUnaryExpr : public ITypeFilterExpr {
 
 class TermFilterExpr : public ITypeFilterExpr {
  public:
+    struct PackedInt64Tag {};
+
     explicit TermFilterExpr(const ColumnInfo& column,
                             std::vector<proto::plan::GenericValue> vals,
                             bool is_in_field = false)
@@ -598,12 +600,33 @@ class TermFilterExpr : public ITypeFilterExpr {
           is_in_field_(is_in_field) {
     }
 
+    explicit TermFilterExpr(const ColumnInfo& column,
+                            std::vector<int64_t> int64_vals,
+                            bool is_in_field,
+                            PackedInt64Tag)
+        : ITypeFilterExpr(),
+          column_(column),
+          int64_vals_(NormalizeSortedUniqueInt64(std::move(int64_vals))),
+          is_in_field_(is_in_field) {
+    }
+
+    bool
+    IsEmpty() const {
+        return vals_.empty() && int64_vals_.empty();
+    }
+
     std::string
     ToString() const override {
         std::string values;
 
-        for (const auto& val : vals_) {
-            values += val.ShortDebugString() + ", ";
+        if (!int64_vals_.empty()) {
+            for (int64_t v : int64_vals_) {
+                values += std::to_string(v) + ", ";
+            }
+        } else {
+            for (const auto& val : vals_) {
+                values += val.ShortDebugString() + ", ";
+            }
         }
 
         std::stringstream ss;
@@ -616,6 +639,15 @@ class TermFilterExpr : public ITypeFilterExpr {
 
     std::string
     BuildCacheSignature() const override {
+        if (!int64_vals_.empty()) {
+            auto result = fmt::format("TermI64:{}:{}:{}:",
+                                      column_.ToString(),
+                                      is_in_field_,
+                                      int64_vals_.size());
+            result.append(reinterpret_cast<const char*>(int64_vals_.data()),
+                          int64_vals_.size() * sizeof(int64_t));
+            return result;
+        }
         // Serialize each typed value separately, then sort/dedupe only the
         // signature input. Evaluation retains its original value ordering.
         std::vector<std::string> values;
@@ -638,14 +670,43 @@ class TermFilterExpr : public ITypeFilterExpr {
     void
     GatherInfo(ExprInfo& info) const override {
         if (IsMaterializedViewSupported(column_.data_type_)) {
-            info.field_id_to_values[column_.field_id_.get()].insert(
-                vals_.begin(), vals_.end());
+            auto& dst = info.field_id_to_values[column_.field_id_.get()];
+            if (!int64_vals_.empty()) {
+                for (int64_t v : int64_vals_) {
+                    proto::plan::GenericValue gv;
+                    gv.set_int64_val(v);
+                    dst.insert(std::move(gv));
+                }
+            } else {
+                dst.insert(vals_.begin(), vals_.end());
+            }
         }
+    }
+
+ private:
+    static std::vector<int64_t>
+    NormalizeSortedUniqueInt64(std::vector<int64_t> vals) {
+        if (vals.size() <= 1) {
+            return vals;
+        }
+        bool strictly_ascending = true;
+        for (size_t i = 1; i < vals.size(); ++i) {
+            if (!(vals[i - 1] < vals[i])) {
+                strictly_ascending = false;
+                break;
+            }
+        }
+        if (!strictly_ascending) {
+            std::sort(vals.begin(), vals.end());
+            vals.erase(std::unique(vals.begin(), vals.end()), vals.end());
+        }
+        return vals;
     }
 
  public:
     const ColumnInfo column_;
     const std::vector<proto::plan::GenericValue> vals_;
+    const std::vector<int64_t> int64_vals_;
     const bool is_in_field_;
 };
 

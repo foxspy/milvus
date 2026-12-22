@@ -175,11 +175,24 @@ template <typename T>
 bool
 PhyTermFilterExpr::CanSkipSegment() {
     auto skip_index = segment_->GetSkipIndex();
-    T min, max;
-    for (auto i = 0; i < expr_->vals_.size(); i++) {
-        auto val = GetValueFromProto<T>(expr_->vals_[i]);
-        max = i == 0 ? val : std::max(val, max);
-        min = i == 0 ? val : std::min(val, min);
+    T min{}, max{};
+    if constexpr (std::is_same_v<T, int64_t>) {
+        if (!expr_->int64_vals_.empty()) {
+            min = expr_->int64_vals_.front();
+            max = expr_->int64_vals_.back();
+        } else {
+            for (auto i = 0; i < expr_->vals_.size(); i++) {
+                auto val = GetValueFromProto<T>(expr_->vals_[i]);
+                max = i == 0 ? val : std::max(val, max);
+                min = i == 0 ? val : std::min(val, min);
+            }
+        }
+    } else {
+        for (auto i = 0; i < expr_->vals_.size(); i++) {
+            auto val = GetValueFromProto<T>(expr_->vals_[i]);
+            max = i == 0 ? val : std::max(val, max);
+            min = i == 0 ? val : std::min(val, min);
+        }
     }
     auto can_skip = [&]() -> bool {
         bool res = false;
@@ -212,8 +225,13 @@ PhyTermFilterExpr::InitPkCacheOffset() {
                 return;
             }
             auto dst_ids = id_array->mutable_int_id();
-            for (const auto& id : expr_->vals_) {
-                dst_ids->add_data(GetValueFromProto<int64_t>(id));
+            if (!expr_->int64_vals_.empty()) {
+                dst_ids->mutable_data()->Add(expr_->int64_vals_.begin(),
+                                             expr_->int64_vals_.end());
+            } else {
+                for (const auto& id : expr_->vals_) {
+                    dst_ids->add_data(GetValueFromProto<int64_t>(id));
+                }
             }
             break;
         }
@@ -899,7 +917,7 @@ PhyTermFilterExpr::ExecTermJsonFieldInVariable(EvalCtx& context) {
 template <typename T>
 VectorPtr
 PhyTermFilterExpr::ExecVisitorImpl(EvalCtx& context) {
-    if (expr_->column_.element_level_ && expr_->vals_.empty()) {
+    if (expr_->column_.element_level_ && expr_->IsEmpty()) {
         return ExecElementLevelEmptyTerm(context);
     }
     if (exec_path_ == ExprExecPath::ScalarIndex && !has_offset_input_) {
@@ -946,23 +964,56 @@ PhyTermFilterExpr::ExecVisitorImplForIndex() {
         return res;
     }
 
+    if constexpr (std::is_same_v<T, int64_t>) {
+        if (!expr_->int64_vals_.empty()) {
+            auto execute_sub_batch = [](Index* index_ptr,
+                                        const std::vector<int64_t>& vals) {
+                TermIndexFunc<int64_t> func;
+                return func(index_ptr, vals.size(), vals.data());
+            };
+            auto res = ProcessIndexChunks<int64_t>(execute_sub_batch,
+                                                   expr_->int64_vals_);
+            AssertInfo(res->size() == real_batch_size,
+                       "internal error: expr processed rows {} not equal "
+                       "expect batch size {}",
+                       res->size(),
+                       real_batch_size);
+            return res;
+        }
+    }
+
     if (!arg_inited_) {
         std::vector<IndexInnerType> vals;
-        for (auto& val : expr_->vals_) {
-            if constexpr (std::is_same_v<T, double>) {
-                if (val.has_int64_val()) {
-                    // only json field will cast int to double because other fields are casted in proxy
-                    vals.emplace_back(static_cast<double>(val.int64_val()));
-                    continue;
+        if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
+            if (!expr_->int64_vals_.empty()) {
+                vals.reserve(expr_->int64_vals_.size());
+                for (int64_t v : expr_->int64_vals_) {
+                    if (v >= static_cast<int64_t>(
+                                 std::numeric_limits<T>::min()) &&
+                        v <= static_cast<int64_t>(
+                                 std::numeric_limits<T>::max())) {
+                        vals.emplace_back(static_cast<T>(v));
+                    }
                 }
             }
+        }
+        if (expr_->int64_vals_.empty()) {
+            for (auto& val : expr_->vals_) {
+                if constexpr (std::is_same_v<T, double>) {
+                    if (val.has_int64_val()) {
+                        // only json field will cast int to double because other fields are casted in proxy
+                        vals.emplace_back(static_cast<double>(val.int64_val()));
+                        continue;
+                    }
+                }
 
-            // Generic overflow handling for all types
-            bool overflowed = false;
-            auto converted_val =
-                GetValueFromProtoWithOverflow<T>(val, overflowed);
-            if (!overflowed) {
-                vals.emplace_back(converted_val);
+                // Generic overflow handling for all types
+                bool overflowed = false;
+                auto converted_val =
+                    GetValueFromProtoWithOverflow<T>(val, overflowed);
+                if (!overflowed) {
+                    vals.emplace_back(converted_val);
+                }
             }
         }
         arg_set_ = std::make_shared<FlatVectorElement<IndexInnerType>>(vals);
@@ -1054,13 +1105,28 @@ PhyTermFilterExpr::ExecVisitorImplForData(EvalCtx& context) {
 
     if (!arg_inited_) {
         std::vector<T> vals;
-        for (auto& val : expr_->vals_) {
-            // Integral overflow process
-            bool overflowed = false;
-            auto converted_val =
-                GetValueFromProtoWithOverflow<T>(val, overflowed);
-            if (!overflowed) {
-                vals.emplace_back(converted_val);
+        if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
+            if (!expr_->int64_vals_.empty()) {
+                vals.reserve(expr_->int64_vals_.size());
+                for (int64_t v : expr_->int64_vals_) {
+                    if (v >= static_cast<int64_t>(
+                                 std::numeric_limits<T>::min()) &&
+                        v <= static_cast<int64_t>(
+                                 std::numeric_limits<T>::max())) {
+                        vals.emplace_back(static_cast<T>(v));
+                    }
+                }
+            }
+        }
+        if (expr_->int64_vals_.empty()) {
+            for (auto& val : expr_->vals_) {
+                // Integral overflow process
+                bool overflowed = false;
+                auto converted_val =
+                    GetValueFromProtoWithOverflow<T>(val, overflowed);
+                if (!overflowed) {
+                    vals.emplace_back(converted_val);
+                }
             }
         }
 
@@ -1371,10 +1437,20 @@ PhyTermFilterExpr::PrefetchRawData() {
     auto skip_index = segment_->GetSkipIndex();
 
     std::vector<T> elements;
-    elements.reserve(expr_->vals_.size());
-    for (const auto& val : expr_->vals_) {
-        auto e = GetValueWithCastNumber<T>(val);
-        elements.push_back(e);
+    if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
+        if (!expr_->int64_vals_.empty()) {
+            elements.reserve(expr_->int64_vals_.size());
+            for (int64_t v : expr_->int64_vals_) {
+                elements.push_back(static_cast<T>(v));
+            }
+        }
+    }
+    if (expr_->int64_vals_.empty()) {
+        elements.reserve(expr_->vals_.size());
+        for (const auto& val : expr_->vals_) {
+            auto e = GetValueWithCastNumber<T>(val);
+            elements.push_back(e);
+        }
     }
 
     std::vector<int64_t> chunks_may_hit;

@@ -1867,6 +1867,82 @@ class Bitset
         mutable std::atomic<bool> sorted_unique{true};
         mutable std::mutex normalize_mutex;
 
+        static void
+        SortAndUniqueExceptions(std::vector<int32_t>& vec) {
+            const size_t n = vec.size();
+            if (n <= 1) {
+                return;
+            }
+            if (n < 64) {
+                std::sort(vec.begin(), vec.end());
+                vec.erase(std::unique(vec.begin(), vec.end()), vec.end());
+                return;
+            }
+
+            // 8-bit LSD radix sort with L1-resident 256-entry histograms,
+            // trivial high-byte pass skipping, and branchless deduplication.
+            uint32_t hist[4][256] = {};
+            const int32_t* init_src = vec.data();
+            for (size_t i = 0; i < n; ++i) {
+                const uint32_t key =
+                    static_cast<uint32_t>(init_src[i]) ^ 0x80000000u;
+                ++hist[0][key & 0xFFu];
+                ++hist[1][(key >> 8) & 0xFFu];
+                ++hist[2][(key >> 16) & 0xFFu];
+                ++hist[3][key >> 24];
+            }
+
+            const uint32_t first_key =
+                static_cast<uint32_t>(init_src[0]) ^ 0x80000000u;
+            int active_pass_idx[4];
+            int active_shifts[4];
+            int num_passes = 0;
+            for (int p = 0; p < 4; ++p) {
+                const uint32_t b = (first_key >> (p * 8)) & 0xFFu;
+                if (hist[p][b] != n) {
+                    active_pass_idx[num_passes] = p;
+                    active_shifts[num_passes] = p * 8;
+                    ++num_passes;
+                }
+            }
+            if (num_passes == 0) {
+                vec.resize(1);
+                return;
+            }
+
+            std::vector<int32_t> tmp(n);
+            int32_t* src = vec.data();
+            int32_t* dst = tmp.data();
+            for (int step = 0; step < num_passes; ++step) {
+                uint32_t* h = hist[active_pass_idx[step]];
+                const int shift = active_shifts[step];
+                uint32_t sum = 0;
+                for (int b = 0; b < 256; ++b) {
+                    const uint32_t c = h[b];
+                    h[b] = sum;
+                    sum += c;
+                }
+                for (size_t i = 0; i < n; ++i) {
+                    const int32_t v = src[i];
+                    const uint32_t key = static_cast<uint32_t>(v) ^ 0x80000000u;
+                    dst[h[(key >> shift) & 0xFFu]++] = v;
+                }
+                std::swap(src, dst);
+            }
+
+            int32_t* out = vec.data();
+            int32_t prev = src[0];
+            out[0] = prev;
+            size_t out_idx = 1;
+            for (size_t i = 1; i < n; ++i) {
+                const int32_t v = src[i];
+                out[out_idx] = v;
+                out_idx += (v != prev);
+                prev = v;
+            }
+            vec.resize(out_idx);
+        }
+
         void
         Normalize() const {
             if (sorted_unique.load(std::memory_order_acquire)) {
@@ -1876,9 +1952,7 @@ class Bitset
             if (sorted_unique.load(std::memory_order_relaxed)) {
                 return;
             }
-            std::sort(exceptions.begin(), exceptions.end());
-            exceptions.erase(std::unique(exceptions.begin(), exceptions.end()),
-                             exceptions.end());
+            SortAndUniqueExceptions(exceptions);
             sorted_unique.store(true, std::memory_order_release);
         }
     };

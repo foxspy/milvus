@@ -1591,6 +1591,19 @@ ProtoParser::ParseTermExprs(const proto::plan::TermExpr& expr_pb) {
     } else {
         Assert(data_type == (DataType)columnInfo.data_type());
     }
+    if (expr_pb.values_size() == 0 && expr_pb.int64_values_size() > 0 &&
+        !columnInfo.is_element_level() && columnInfo.nested_path_size() == 0 &&
+        (data_type == DataType::INT8 || data_type == DataType::INT16 ||
+         data_type == DataType::INT32 || data_type == DataType::INT64 ||
+         data_type == DataType::TIMESTAMPTZ)) {
+        std::vector<int64_t> int64_values(expr_pb.int64_values().begin(),
+                                          expr_pb.int64_values().end());
+        return std::make_shared<expr::TermFilterExpr>(
+            columnInfo,
+            std::move(int64_values),
+            expr_pb.is_in_field(),
+            expr::TermFilterExpr::PackedInt64Tag{});
+    }
     std::vector<::milvus::proto::plan::GenericValue> values;
     values.reserve(expr_pb.values_size());
     for (size_t i = 0; i < expr_pb.values_size(); i++) {

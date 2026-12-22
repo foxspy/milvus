@@ -68,9 +68,10 @@ func WrapPlanCreationError(err error, context string) error {
 // one client blob create independent blob fields in the compiled plan, and
 // rejecting here avoids allocating the amplified serialized buffer.
 func MarshalPlanWithMembershipFilterSizeLimit(plan *planpb.PlanNode, accumulatedSize int64) ([]byte, int64, error) {
+	wirePlan := planparserv2.CloneAndPackTermExprsForWire(plan)
 	nextSize := accumulatedSize
-	if planparserv2.PlanContainsMembershipFilter(plan) {
-		planSize := int64(proto.Size(plan))
+	if planparserv2.PlanContainsMembershipFilter(wirePlan) {
+		planSize := int64(proto.Size(wirePlan))
 		maxSize := paramtable.Get().ProxyCfg.MaxMembershipFilterPlanSize.GetAsInt64()
 		if accumulatedSize > maxSize || planSize > maxSize-accumulatedSize {
 			return nil, accumulatedSize, merr.WrapErrParameterTooLarge(fmt.Sprintf(
@@ -80,7 +81,7 @@ func MarshalPlanWithMembershipFilterSizeLimit(plan *planpb.PlanNode, accumulated
 		nextSize += planSize
 	}
 
-	serialized, err := proto.Marshal(plan)
+	serialized, err := proto.Marshal(wirePlan)
 	if err != nil {
 		return nil, accumulatedSize, err
 	}

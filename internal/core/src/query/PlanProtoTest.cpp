@@ -782,3 +782,30 @@ TEST(PlanProto, StrictGroupSettings) {
                      SegcoreError);
     }
 }
+
+TEST(PlanProto, ParsesPackedInt64TermExprSortedUnique) {
+    using namespace milvus;
+    namespace planpb = milvus::proto::plan;
+
+    auto schema = BuildSchema();
+    const auto scalar_field_id = schema->get_field_id(FieldName("age"));
+    planpb::PlanNode plan_node;
+    auto* term =
+        plan_node.mutable_query()->mutable_predicates()->mutable_term_expr();
+    term->mutable_column_info()->set_field_id(scalar_field_id.get());
+    term->mutable_column_info()->set_data_type(proto::schema::DataType::Int64);
+    for (int64_t v : {42, 10, 99, 10, -5, 42}) {
+        term->add_int64_values(v);
+    }
+
+    auto parsed_plan = query::ProtoParser(schema).CreateRetrievePlan(plan_node);
+    auto filter_node = FindFilterBitsNode(parsed_plan->plan_node_->plannodes_);
+    ASSERT_NE(filter_node, nullptr);
+    auto term_expr = std::dynamic_pointer_cast<const expr::TermFilterExpr>(
+        filter_node->filter());
+    ASSERT_NE(term_expr, nullptr);
+    EXPECT_TRUE(term_expr->vals_.empty());
+    const std::vector<int64_t> expected = {-5, 10, 42, 99};
+    EXPECT_EQ(term_expr->int64_vals_, expected);
+    EXPECT_FALSE(term_expr->BuildCacheSignature().empty());
+}

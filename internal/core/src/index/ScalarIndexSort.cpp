@@ -463,26 +463,219 @@ ScalarIndexSort<T>::Load(milvus::tracer::TraceContext ctx,
     LoadWithoutAssemble(binary_set, config);
 }
 
+namespace {
+
+template <typename T>
+ALWAYS_INLINE const IndexStructure<T>*
+FindEqualRangeEnd(const IndexStructure<T>* lb,
+                  const IndexStructure<T>* idx_end,
+                  const T val) {
+    auto step_lo = lb + 1;
+    if (step_lo == idx_end || step_lo->a_ != val) {
+        return step_lo;
+    }
+    size_t step = 2;
+    ++step_lo;
+    while (static_cast<size_t>(idx_end - step_lo) > step &&
+           (step_lo + step)->a_ == val) {
+        step_lo += step;
+        step <<= 1;
+    }
+    const auto step_hi = (static_cast<size_t>(idx_end - step_lo) > step)
+                             ? (step_lo + step)
+                             : idx_end;
+    return std::upper_bound(step_lo, step_hi, IndexStructure<T>(val));
+}
+
+template <typename T, bool BoundsValid, typename EmitFn>
+void
+SearchSortedValuesRecursive(const IndexStructure<T>* idx_lo,
+                            const IndexStructure<T>* idx_hi,
+                            const T* vals,
+                            size_t val_lo,
+                            size_t val_hi,
+                            EmitFn&& emit) {
+    while (val_lo < val_hi && idx_lo < idx_hi) {
+        if constexpr (BoundsValid) {
+            if (vals[val_hi - 1] < idx_lo->a_ ||
+                vals[val_lo] > (idx_hi - 1)->a_) {
+                return;
+            }
+        }
+        const size_t val_mid = val_lo + ((val_hi - val_lo) >> 1);
+        const T mid_val = vals[val_mid];
+        const auto lb =
+            std::lower_bound(idx_lo, idx_hi, IndexStructure<T>(mid_val));
+        auto right_idx_lo = lb;
+        const bool matched = (lb != idx_hi && lb->a_ == mid_val);
+        if (matched) {
+            right_idx_lo = FindEqualRangeEnd(lb, idx_hi, mid_val);
+        }
+
+        if (val_lo < val_mid && idx_lo < lb) {
+            SearchSortedValuesRecursive<T, BoundsValid>(
+                idx_lo, lb, vals, val_lo, val_mid, emit);
+        }
+        if (matched) {
+            emit(lb, right_idx_lo);
+        }
+        idx_lo = right_idx_lo;
+        val_lo = val_mid + 1;
+    }
+}
+
+template <typename T, typename EmitFn>
+void
+ForEachMatchingScalarRange(const IndexStructure<T>* idx_begin,
+                           const IndexStructure<T>* idx_end,
+                           const size_t n,
+                           const T* values,
+                           EmitFn&& emit) {
+    if (n == 0 || idx_begin == idx_end) {
+        return;
+    }
+
+    if constexpr (std::is_same_v<T, bool>) {
+        bool has_false = false;
+        bool has_true = false;
+        for (size_t i = 0; i < n; ++i) {
+            has_false |= !values[i];
+            has_true |= values[i];
+            if (has_false && has_true) {
+                break;
+            }
+        }
+        if (has_false && has_true) {
+            emit(idx_begin, idx_end);
+            return;
+        }
+        const bool target_val = has_true;
+        const auto lb = std::lower_bound(
+            idx_begin, idx_end, IndexStructure<bool>(target_val));
+        if (lb != idx_end && lb->a_ == target_val) {
+            const auto ub =
+                target_val ? idx_end : FindEqualRangeEnd(lb, idx_end, false);
+            emit(lb, ub);
+        }
+        return;
+    } else {
+        const bool bounds_valid = !std::is_floating_point_v<T> ||
+                                  (!(idx_begin->a_ != idx_begin->a_) &&
+                                   !((idx_end - 1)->a_ != (idx_end - 1)->a_));
+
+        if (n == 1) {
+            const T val = values[0];
+            if constexpr (std::is_floating_point_v<T>) {
+                if (val != val) {
+                    return;
+                }
+            }
+            if (bounds_valid &&
+                (val < idx_begin->a_ || val > (idx_end - 1)->a_)) {
+                return;
+            }
+            const auto lb =
+                std::lower_bound(idx_begin, idx_end, IndexStructure<T>(val));
+            if (lb != idx_end && lb->a_ == val) {
+                const auto ub = FindEqualRangeEnd(lb, idx_end, val);
+                emit(lb, ub);
+            }
+            return;
+        }
+
+        bool strictly_ascending = true;
+        if constexpr (std::is_floating_point_v<T>) {
+            if (values[0] != values[0]) {
+                strictly_ascending = false;
+            }
+        }
+        if (strictly_ascending) {
+            for (size_t i = 1; i < n; ++i) {
+                if (!(values[i - 1] < values[i])) {
+                    strictly_ascending = false;
+                    break;
+                }
+            }
+        }
+
+        constexpr size_t kStackBufCap = 64;
+        T stack_buf[kStackBufCap];
+        std::vector<T> heap_buf;
+        const T* sorted_vals = values;
+        size_t sorted_len = n;
+
+        if (!strictly_ascending) {
+            T* buf = nullptr;
+            if (n <= kStackBufCap) {
+                buf = stack_buf;
+            } else {
+                heap_buf.resize(n);
+                buf = heap_buf.data();
+            }
+            size_t valid_n = 0;
+            if constexpr (std::is_floating_point_v<T>) {
+                for (size_t i = 0; i < n; ++i) {
+                    if (!(values[i] != values[i])) {
+                        buf[valid_n++] = values[i];
+                    }
+                }
+            } else {
+                std::copy_n(values, n, buf);
+                valid_n = n;
+            }
+            if (valid_n == 0) {
+                return;
+            }
+            std::sort(buf, buf + valid_n);
+            sorted_len =
+                static_cast<size_t>(std::unique(buf, buf + valid_n) - buf);
+            sorted_vals = buf;
+        }
+
+        size_t val_lo = 0;
+        size_t val_hi = sorted_len;
+        if (bounds_valid) {
+            const T seg_min = idx_begin->a_;
+            const T seg_max = (idx_end - 1)->a_;
+            if (sorted_vals[sorted_len - 1] < seg_min ||
+                sorted_vals[0] > seg_max) {
+                return;
+            }
+            if (sorted_vals[0] < seg_min) {
+                val_lo = static_cast<size_t>(
+                    std::lower_bound(
+                        sorted_vals, sorted_vals + sorted_len, seg_min) -
+                    sorted_vals);
+            }
+            if (val_lo < val_hi && sorted_vals[val_hi - 1] > seg_max) {
+                val_hi = static_cast<size_t>(
+                    std::upper_bound(sorted_vals + val_lo,
+                                     sorted_vals + sorted_len,
+                                     seg_max) -
+                    sorted_vals);
+            }
+            SearchSortedValuesRecursive<T, true>(
+                idx_begin, idx_end, sorted_vals, val_lo, val_hi, emit);
+        } else {
+            SearchSortedValuesRecursive<T, false>(
+                idx_begin, idx_end, sorted_vals, val_lo, val_hi, emit);
+        }
+    }
+}
+
+}  // namespace
+
 template <typename T>
 const TargetBitmap
 ScalarIndexSort<T>::In(const size_t n, const T* values) {
     AssertInfo(is_built_, "index has not been built");
     TargetBitmap bitset(Count());
-    for (size_t i = 0; i < n; ++i) {
-        const auto target = IndexStructure<T>(*(values + i));
-        auto lb = std::lower_bound(begin(), end(), target);
-        auto ub = std::upper_bound(lb, end(), target);
-        for (; lb < ub; ++lb) {
-            if (lb->a_ != target.a_) {
-                LOG_ERROR(
-                    "error happens in ScalarIndexSort<T>::In, "
-                    "expected value is: {}, but real value is: {}",
-                    target.a_,
-                    lb->a_);
+    ForEachMatchingScalarRange(
+        begin(), end(), n, values, [&](auto lb, auto ub) {
+            for (; lb < ub; ++lb) {
+                bitset[lb->idx_] = true;
             }
-            bitset[lb->idx_] = true;
-        }
-    }
+        });
     return bitset;
 }
 
@@ -492,21 +685,12 @@ ScalarIndexSort<T>::NotIn(const size_t n, const T* values) {
     AssertInfo(is_built_, "index has not been built");
     // NotIn must keep null rows false, so start from the validity bitmap.
     auto bitset = valid_bitset_.clone();
-    for (size_t i = 0; i < n; ++i) {
-        const auto target = IndexStructure<T>(*(values + i));
-        auto lb = std::lower_bound(begin(), end(), target);
-        auto ub = std::upper_bound(lb, end(), target);
-        for (; lb < ub; ++lb) {
-            if (lb->a_ != target.a_) {
-                LOG_ERROR(
-                    "error happens in ScalarIndexSort<T>::NotIn, "
-                    "expected value is: {}, but real value is: {}",
-                    target.a_,
-                    lb->a_);
+    ForEachMatchingScalarRange(
+        begin(), end(), n, values, [&](auto lb, auto ub) {
+            for (; lb < ub; ++lb) {
+                bitset[lb->idx_] = false;
             }
-            bitset[lb->idx_] = false;
-        }
-    }
+        });
     return bitset;
 }
 

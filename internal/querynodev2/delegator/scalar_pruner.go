@@ -273,6 +273,16 @@ func ParseTermExpr(exprPb *planpb.TermExpr, parseCtx *ParseContext) (Expr, error
 	if exprPb.GetColumnInfo().GetFieldId() != parseCtx.keyFieldIDToPrune {
 		return nil, nil
 	}
+	if intVals := exprPb.GetInt64Values(); len(intVals) > 0 && len(exprPb.GetValues()) == 0 {
+		scalarVals := make([]storage.ScalarFieldValue, 0, len(intVals))
+		for _, v := range intVals {
+			gv := &planpb.GenericValue{Val: &planpb.GenericValue_Int64Val{Int64Val: v}}
+			if innerVal, err := storage.NewScalarFieldValueFromGenericValue(parseCtx.dataType, gv); err == nil {
+				scalarVals = append(scalarVals, innerVal)
+			}
+		}
+		return NewTermExpr(scalarVals), nil
+	}
 	scalarVals := make([]storage.ScalarFieldValue, 0)
 	for _, val := range exprPb.GetValues() {
 		innerVal, err := storage.NewScalarFieldValueFromGenericValue(parseCtx.dataType, val)

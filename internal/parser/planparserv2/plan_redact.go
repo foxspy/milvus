@@ -75,7 +75,21 @@ func redactTemplateValues(root *planpb.Expr) func() {
 			elide(e.BinaryRangeExpr.GetLowerTemplateVariableName(), &e.BinaryRangeExpr.LowerValue)
 			elide(e.BinaryRangeExpr.GetUpperTemplateVariableName(), &e.BinaryRangeExpr.UpperValue)
 		case *planpb.Expr_TermExpr:
-			elideList(e.TermExpr.GetTemplateVariableName(), &e.TermExpr.Values)
+			if name := e.TermExpr.GetTemplateVariableName(); name != "" && len(e.TermExpr.Int64Values) > 0 && len(e.TermExpr.Values) == 0 {
+				savedInts := e.TermExpr.Int64Values
+				e.TermExpr.Int64Values = nil
+				e.TermExpr.Values = []*planpb.GenericValue{{
+					Val: &planpb.GenericValue_StringVal{
+						StringVal: fmt.Sprintf("<template %s elided, %d values>", name, len(savedInts)),
+					},
+				}}
+				restores = append(restores, func() {
+					e.TermExpr.Values = nil
+					e.TermExpr.Int64Values = savedInts
+				})
+			} else {
+				elideList(e.TermExpr.GetTemplateVariableName(), &e.TermExpr.Values)
+			}
 		case *planpb.Expr_JsonContainsExpr:
 			elideList(e.JsonContainsExpr.GetTemplateVariableName(), &e.JsonContainsExpr.Elements)
 		case *planpb.Expr_BinaryArithOpEvalRangeExpr:

@@ -79,11 +79,23 @@ func ParsePartitionKeysFromUnaryExpr(expr *planpb.UnaryExpr, keyType KeyType) ([
 
 // ParsePartitionKeysFromTermExpr parses TermExpr is prunble.
 // it checks if the term expression is a partition key or clustering key.
+func termExprGenericValues(expr *planpb.TermExpr) []*planpb.GenericValue {
+	if vals := expr.GetValues(); len(vals) > 0 || len(expr.GetInt64Values()) == 0 {
+		return vals
+	}
+	intVals := expr.GetInt64Values()
+	out := make([]*planpb.GenericValue, len(intVals))
+	for i, v := range intVals {
+		out[i] = &planpb.GenericValue{Val: &planpb.GenericValue_Int64Val{Int64Val: v}}
+	}
+	return out
+}
+
 func ParsePartitionKeysFromTermExpr(expr *planpb.TermExpr, keyType KeyType) ([]*planpb.GenericValue, bool) {
 	if keyType == PartitionKey && expr.GetColumnInfo().GetIsPartitionKey() {
-		return expr.GetValues(), true
+		return termExprGenericValues(expr), true
 	} else if keyType == ClusteringKey && expr.GetColumnInfo().GetIsClusteringKey() {
-		return expr.GetValues(), true
+		return termExprGenericValues(expr), true
 	}
 	return nil, false
 }

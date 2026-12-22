@@ -6465,6 +6465,72 @@ ChunkedSegmentSealedImpl::FillPrimaryKeys(const query::Plan* plan,
     SegmentInternalInterface::FillPrimaryKeys(plan, results, op_ctx);
 }
 
+bool
+ChunkedSegmentSealedImpl::FillStringPrimaryKeysIntoArena(
+    const int64_t* seg_offsets,
+    size_t size,
+    std::vector<char>& arena,
+    std::string_view* out_views,
+    StorageCost& storage_cost,
+    milvus::OpContext* op_ctx) const {
+    std::shared_lock lck(mutex_);
+    auto snapshot = CapturePublishedState();
+    auto schema_snapshot = snapshot->schema;
+    auto pk_field_id_opt = schema_snapshot->get_primary_field_id();
+    AssertInfo(pk_field_id_opt.has_value(),
+               "Cannot get primary key offset from schema");
+    auto pk_field_id = pk_field_id_opt.value();
+    auto pk_type = schema_snapshot->operator[](pk_field_id).get_data_type();
+    if (pk_type != DataType::VARCHAR) {
+        return false;
+    }
+    auto column = get_column(snapshot->runtime, pk_field_id);
+    if (column == nullptr) {
+        return false;
+    }
+    if (size == 0) {
+        return true;
+    }
+
+    segcore::CheckCancellation(
+        op_ctx, get_segment_id(), "FillStringPrimaryKeysIntoArena");
+    milvus::OpContext local_ctx;
+    local_ctx.runtime_load_priority = milvus::proto::common::LoadPriority::HIGH;
+    if (op_ctx != nullptr) {
+        local_ctx.cancellation_token = op_ctx->cancellation_token;
+        local_ctx.runtime_load_priority =
+            op_ctx->runtime_load_priority.value_or(
+                milvus::proto::common::LoadPriority::HIGH);
+    }
+
+    arena.clear();
+    arena.reserve(size * 32);
+    std::vector<std::pair<size_t, size_t>> spans(size);
+    column->BulkRawStringAt(
+        &local_ctx,
+        [&arena, &spans](std::string_view value, size_t offset, bool is_valid) {
+            AssertInfo(is_valid, "primary key must not be null");
+            const size_t pos = arena.size();
+            if (!value.empty()) {
+                arena.insert(
+                    arena.end(), value.data(), value.data() + value.size());
+            }
+            spans[offset] = {pos, value.size()};
+        },
+        seg_offsets,
+        size);
+
+    const char* base = arena.data();
+    for (size_t i = 0; i < size; ++i) {
+        out_views[i] = std::string_view(base + spans[i].first, spans[i].second);
+    }
+    storage_cost.scanned_remote_bytes +=
+        local_ctx.storage_usage.scanned_cold_bytes.load();
+    storage_cost.scanned_total_bytes +=
+        local_ctx.storage_usage.scanned_total_bytes.load();
+    return true;
+}
+
 std::unique_ptr<DataArray>
 ChunkedSegmentSealedImpl::get_raw_data_from_state(
     const PublishedSegmentState& snapshot,
