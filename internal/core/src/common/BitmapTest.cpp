@@ -185,3 +185,50 @@ TEST(Bitmap, AdaptiveSparseRadixNormalize) {
     }
     EXPECT_EQ(actual, expected);
 }
+
+TEST(Bitmap, AdaptiveSparsePreSortedFastPath) {
+    using namespace milvus;
+    constexpr size_t kUniverse = 1000000;
+    constexpr size_t kCap = 20000;
+
+    // Case 1: Strictly increasing contiguous runs (e.g. clustered scalar index IN hits).
+    {
+        auto sparse_bm = TargetBitmap::Adaptive(kUniverse, true, kCap, 1);
+        std::vector<int32_t> expected;
+        for (int run = 0; run < 10; ++run) {
+            const int32_t base = run * 5000 + 100;
+            for (int32_t off = 0; off < 120; ++off) {
+                sparse_bm[base + off] = false;
+                expected.push_back(base + off);
+            }
+        }
+        std::vector<int32_t> actual;
+        size_t cursor = 0;
+        int32_t batch[256];
+        while (size_t n = sparse_bm.ReadUnsetBatch(cursor, batch, 256)) {
+            actual.insert(actual.end(), batch, batch + n);
+        }
+        EXPECT_EQ(actual, expected);
+    }
+
+    // Case 2: Almost sorted except duplicate/inversion near the end -> falls back cleanly.
+    {
+        auto sparse_bm = TargetBitmap::Adaptive(kUniverse, true, kCap, 1);
+        std::vector<int32_t> expected;
+        for (int32_t id = 100; id < 300; ++id) {
+            sparse_bm[id] = false;
+            expected.push_back(id);
+        }
+        sparse_bm[250] = false;
+        sparse_bm[50] = false;
+        expected.insert(expected.begin(), 50);
+
+        std::vector<int32_t> actual;
+        size_t cursor = 0;
+        int32_t batch[256];
+        while (size_t n = sparse_bm.ReadUnsetBatch(cursor, batch, 256)) {
+            actual.insert(actual.end(), batch, batch + n);
+        }
+        EXPECT_EQ(actual, expected);
+    }
+}

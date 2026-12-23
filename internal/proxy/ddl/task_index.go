@@ -19,6 +19,7 @@ package ddl
 import (
 	"context"
 	"fmt"
+	"maps"
 	"strings"
 
 	"github.com/cockroachdb/errors"
@@ -29,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/fieldvalidator"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/types"
+	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
 	"github.com/milvus-io/milvus/internal/util/vecindexmgr"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -95,6 +97,7 @@ type CreateIndexTask struct {
 	newExtraParams []*commonpb.KeyValuePair
 
 	collectionID                     UniqueID
+	collectionSchema                 *schemapb.CollectionSchema
 	functionSchema                   *schemapb.FunctionSchema
 	fieldSchema                      *schemapb.FieldSchema
 	userAutoIndexMetricTypeSpecified bool
@@ -481,6 +484,22 @@ func (cit *CreateIndexTask) parseIndexParams(ctx context.Context) error {
 		return err
 	}
 
+	// Preserve physical [clusteringKey, pk] storage order inside Cardinal vector
+	// datasets by defaulting HNSW builds on scalar-clustered collections to GRAPH
+	// (skipping internal IVF k-means vector reordering unless explicitly requested).
+	if isVecIndex &&
+		typeutil.IsDenseFloatVectorType(cit.fieldSchema.DataType) &&
+		importutilv2.GetScalarClusteringSortKeyField(cit.collectionSchema) != nil &&
+		strings.EqualFold(indexParamsMap[common.IndexTypeKey], "HNSW") {
+		if _, hasAlgo := indexParamsMap["index_algo"]; !hasAlgo {
+			probe := maps.Clone(indexParamsMap)
+			probe["index_algo"] = "GRAPH"
+			if indexparamcheck.ValidateFieldIndexParams(cit.fieldSchema, probe) == nil {
+				indexParamsMap["index_algo"] = "GRAPH"
+			}
+		}
+	}
+
 	err = checkTrain(ctx, cit.fieldSchema, indexParamsMap, cit.checkVecIndexWithDataType)
 	if err != nil {
 		// checkTrain may propagate errors from indexparamcheck (not yet
@@ -528,6 +547,7 @@ func (cit *CreateIndexTask) getIndexedFieldAndFunction(ctx context.Context) erro
 		mlog.Error(ctx, "failed to get collection schema", mlog.Err(err))
 		return merr.Wrap(err, "failed to get collection schema")
 	}
+	cit.collectionSchema = schema.CollectionSchema
 
 	field, err := schema.SchemaHelper.GetFieldFromNameDefaultJSON(cit.req.GetFieldName())
 	if err != nil {

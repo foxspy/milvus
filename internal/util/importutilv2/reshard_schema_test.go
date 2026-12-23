@@ -42,6 +42,30 @@ func TestSortFieldIDsDerivesFromSchema(t *testing.T) {
 	ids, err = SortFieldIDs(namespace)
 	require.NoError(t, err)
 	require.Equal(t, []int64{101, 100}, ids)
+	require.True(t, UsesCompositeSortOrder(namespace))
+	require.False(t, UsesCompositeSortOrder(pkOnly))
+
+	scalarClustered := &schemapb.CollectionSchema{
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, DataType: schemapb.DataType_VarChar, IsPrimaryKey: true},
+			{FieldID: 106, DataType: schemapb.DataType_Int64, IsClusteringKey: true},
+		},
+	}
+	ids, err = SortFieldIDs(scalarClustered)
+	require.NoError(t, err)
+	require.Equal(t, []int64{106, 100}, ids)
+	require.True(t, UsesCompositeSortOrder(scalarClustered))
+
+	nullableClustered := &schemapb.CollectionSchema{
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, DataType: schemapb.DataType_VarChar, IsPrimaryKey: true},
+			{FieldID: 106, DataType: schemapb.DataType_Int64, IsClusteringKey: true, Nullable: true},
+		},
+	}
+	ids, err = SortFieldIDs(nullableClustered)
+	require.NoError(t, err)
+	require.Equal(t, []int64{100}, ids)
+	require.False(t, UsesCompositeSortOrder(nullableClustered))
 }
 
 func TestFragmentSchemaDerivesFromCollectionSchema(t *testing.T) {

@@ -33,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -442,8 +443,8 @@ func (t *sortCompactionTask) sortSegment(ctx context.Context) (*datapb.Compactio
 	metrics.DataNodeCompactionStageLatency.WithLabelValues(nodeID, compType, "flush").Observe(float64(flushCost.Milliseconds()))
 	metrics.DataNodeCompactionStageLatency.WithLabelValues(nodeID, compType, "compress").Observe(float64(compressCost.Milliseconds()))
 
-	isNamespaceSorted := t.plan.GetSchema().GetEnableNamespace()
-	isSorted := !isNamespaceSorted
+	isCompositeSorted := importutilv2.UsesCompositeSortOrder(t.plan.GetSchema())
+	isSorted := !isCompositeSorted
 	res := []*datapb.CompactionSegment{
 		{
 			PlanID:              t.GetPlanID(),
@@ -454,7 +455,7 @@ func (t *sortCompactionTask) sortSegment(ctx context.Context) (*datapb.Compactio
 			Bm25Logs:            bm25StatsLogs,
 			Channel:             t.GetChannelName(),
 			IsSorted:            isSorted,
-			IsSortedByNamespace: isNamespaceSorted,
+			IsSortedByNamespace: isCompositeSorted,
 			StorageVersion:      t.storageVersion,
 			Manifest:            manifest,
 			ExpirQuantiles:      expirQuantiles,

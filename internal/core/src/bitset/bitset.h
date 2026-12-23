@@ -1873,6 +1873,15 @@ class Bitset
             if (n <= 1) {
                 return;
             }
+            const int32_t* init_src = vec.data();
+            size_t sorted_prefix = 1;
+            while (sorted_prefix < n &&
+                   init_src[sorted_prefix] > init_src[sorted_prefix - 1]) {
+                ++sorted_prefix;
+            }
+            if (sorted_prefix == n) {
+                return;
+            }
             if (n < 64) {
                 std::sort(vec.begin(), vec.end());
                 vec.erase(std::unique(vec.begin(), vec.end()), vec.end());
@@ -1882,7 +1891,6 @@ class Bitset
             // 8-bit LSD radix sort with L1-resident 256-entry histograms,
             // trivial high-byte pass skipping, and branchless deduplication.
             uint32_t hist[4][256] = {};
-            const int32_t* init_src = vec.data();
             for (size_t i = 0; i < n; ++i) {
                 const uint32_t key =
                     static_cast<uint32_t>(init_src[i]) ^ 0x80000000u;

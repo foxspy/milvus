@@ -31,6 +31,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/datacoord/taskresource"
 	"github.com/milvus-io/milvus/internal/json"
+	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	importcommon "github.com/milvus-io/milvus/internal/util/importutilv2/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -410,8 +411,8 @@ func (t *importTaskV3) acceptResult(results []*datapb.ImportTaskV3Result) error 
 	if err := validateImportResults(results, 1); err != nil {
 		return err
 	}
-	namespaceSorted := job.GetSchema().GetEnableNamespace()
-	return applyImportResults(context.TODO(), t.meta, p.GetCollectionId(), schemaVersion, []int64{p.GetSegmentId()}, !namespaceSorted, namespaceSorted, results)
+	compositeSorted := importutilv2.UsesCompositeSortOrder(job.GetSchema())
+	return applyImportResults(context.TODO(), t.meta, p.GetCollectionId(), schemaVersion, []int64{p.GetSegmentId()}, !compositeSorted, compositeSorted, results)
 }
 
 func (t *importTaskV3) DropTaskOnWorker(cluster session.Cluster) {

@@ -13,6 +13,7 @@ import (
 	"github.com/milvus-io/milvus/internal/compaction"
 	"github.com/milvus-io/milvus/internal/flushcommon/io"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -167,10 +168,10 @@ func mergeSortMultipleSegments(ctx context.Context,
 	}
 
 	res := writer.GetCompactionSegments()
-	isNamespaceSorted := plan.GetSchema().GetEnableNamespace()
+	isCompositeSorted := importutilv2.UsesCompositeSortOrder(plan.GetSchema())
 	for _, seg := range res {
-		seg.IsSorted = !isNamespaceSorted
-		seg.IsSortedByNamespace = isNamespaceSorted
+		seg.IsSorted = !isCompositeSorted
+		seg.IsSortedByNamespace = isCompositeSorted
 	}
 
 	var (

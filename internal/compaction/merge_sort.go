@@ -16,7 +16,10 @@
 
 package compaction
 
-import "github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+import (
+	"github.com/milvus-io/milvus/internal/util/importutilv2"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+)
 
 // CanMergeSort reports whether this plan is eligible for storage.MergeSort,
 // which merges without sorting and so requires every input to already be
@@ -27,16 +30,13 @@ func CanMergeSort(plan *datapb.CompactionPlan, params Params) bool {
 		return false
 	}
 	// The two sorted flags record which order the compactors that write sorted
-	// output used. datanode/services.go derives this plan's merge key from the
-	// same EnableNamespace setting -- [pk], or [partitionKey, pk] -- so the flag
-	// that must be set is the matching one, not either one. It also rejects the
-	// plan outright when a namespace-enabled collection has no partition key
-	// (namespace.mode=partition), which is why reading the setting is enough
-	// here rather than inspecting the merge key itself.
-	namespaceEnabled := plan.GetSchema().GetEnableNamespace()
+	// output used. datanode/services.go derives this plan's merge key from
+	// importutilv2.SortFieldIDs -- [pk], or [leadingKey, pk] -- so the flag
+	// that must be set is the matching one, not either one.
+	compositeSorted := importutilv2.UsesCompositeSortOrder(plan.GetSchema())
 	for _, segment := range plan.GetSegmentBinlogs() {
 		sortedByMergeKey := segment.GetIsSorted()
-		if namespaceEnabled {
+		if compositeSorted {
 			sortedByMergeKey = segment.GetIsSortedByNamespace()
 		}
 		if !sortedByMergeKey {

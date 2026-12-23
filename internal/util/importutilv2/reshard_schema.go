@@ -33,16 +33,47 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+// GetScalarClusteringSortKeyField returns the collection's scalar clustering
+// key field when it can serve as the primary physical sort key ahead of PK
+// (non-nullable Int64 or VarChar on a non-namespace collection).
+func GetScalarClusteringSortKeyField(schema *schemapb.CollectionSchema) *schemapb.FieldSchema {
+	if schema == nil || schema.GetEnableNamespace() {
+		return nil
+	}
+	for _, field := range schema.GetFields() {
+		if field.GetIsClusteringKey() &&
+			!field.GetIsPrimaryKey() &&
+			!field.GetNullable() &&
+			(field.GetDataType() == schemapb.DataType_Int64 || field.GetDataType() == schemapb.DataType_VarChar) {
+			return field
+		}
+	}
+	return nil
+}
+
+// UsesCompositeSortOrder reports whether segments of schema are sorted by a
+// leading non-PK key ([partitionKey, pk] or [clusteringKey, pk]) rather than
+// primary key alone. Such segments set IsSortedByNamespace=true and
+// IsSorted=false so DataCoord treats them as sort-converged while QueryNode
+// builds a pk2offset index instead of binary-searching PK.
+func UsesCompositeSortOrder(schema *schemapb.CollectionSchema) bool {
+	return schema.GetEnableNamespace() || GetScalarClusteringSortKeyField(schema) != nil
+}
+
 // SortFieldIDs returns the collection's storage sort order: the partition key
-// first for namespace collections, the primary key always. Sort compaction and
-// Import V3 must produce identically-ordered output, so both derive the order
-// here rather than one sending it to the other.
+// first for namespace collections, or a supported scalar clustering key first,
+// followed by the primary key. Sort compaction and Import V3 must produce
+// identically-ordered output, so both derive the order here rather than one
+// sending it to the other.
 func SortFieldIDs(schema *schemapb.CollectionSchema) ([]int64, error) {
 	pk, err := typeutil.GetPrimaryFieldSchema(schema)
 	if err != nil {
 		return nil, err
 	}
 	if !schema.GetEnableNamespace() {
+		if ck := GetScalarClusteringSortKeyField(schema); ck != nil {
+			return []int64{ck.GetFieldID(), pk.GetFieldID()}, nil
+		}
 		return []int64{pk.GetFieldID()}, nil
 	}
 	partitionKey, err := typeutil.GetPartitionKeyFieldSchema(schema)

@@ -745,6 +745,47 @@ func Test_parseIndexParams(t *testing.T) {
 				},
 			}, cit2.newTypeParams)
 	})
+	t.Run("scalar clustering key defaults HNSW index_algo to GRAPH", func(t *testing.T) {
+		paramtable.Get().Save(paramtable.Get().AutoIndexConfig.Enable.Key, "true")
+		indexParams := map[string]any{
+			common.IndexTypeKey:  "HNSW",
+			common.MetricTypeKey: "IP",
+			"M":                  18,
+			"efConstruction":     240,
+			"level":              1,
+		}
+		indexParamsStr, err := json.Marshal(indexParams)
+		assert.NoError(t, err)
+		paramtable.Get().Save(paramtable.Get().AutoIndexConfig.IndexParams.Key, string(indexParamsStr))
+
+		clusteredTask := &CreateIndexTask{
+			req: &milvuspb.CreateIndexRequest{
+				ExtraParams: []*commonpb.KeyValuePair{
+					{Key: common.IndexTypeKey, Value: "AUTOINDEX"},
+					{Key: common.MetricTypeKey, Value: "IP"},
+				},
+			},
+			collectionSchema: &schemapb.CollectionSchema{
+				Fields: []*schemapb.FieldSchema{
+					{FieldID: 100, Name: "pk", DataType: schemapb.DataType_VarChar, IsPrimaryKey: true},
+					{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector, TypeParams: []*commonpb.KeyValuePair{{Key: DimKey, Value: "256"}}},
+					{FieldID: 106, Name: "cluster_key", DataType: schemapb.DataType_Int64, IsClusteringKey: true},
+				},
+			},
+			fieldSchema: &schemapb.FieldSchema{
+				FieldID:    101,
+				Name:       "vec",
+				DataType:   schemapb.DataType_FloatVector,
+				TypeParams: []*commonpb.KeyValuePair{{Key: DimKey, Value: "256"}},
+			},
+		}
+		err = clusteredTask.parseIndexParams(context.TODO())
+		assert.NoError(t, err)
+		assert.Contains(t, clusteredTask.newIndexParams, &commonpb.KeyValuePair{
+			Key:   "index_algo",
+			Value: "GRAPH",
+		})
+	})
 	t.Run("create index on json field", func(t *testing.T) {
 		cit3 := &CreateIndexTask{
 			Condition: nil,

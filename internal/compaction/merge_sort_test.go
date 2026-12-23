@@ -129,4 +129,28 @@ func TestCanMergeSortMatchesMergeKey(t *testing.T) {
 		}
 		assert.False(t, CanMergeSort(plan, params))
 	})
+
+	t.Run("scalar clustering key requires composite-sorted flag", func(t *testing.T) {
+		clusteredSchema := &schemapb.CollectionSchema{
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, DataType: schemapb.DataType_VarChar, IsPrimaryKey: true},
+				{FieldID: 106, DataType: schemapb.DataType_Int64, IsClusteringKey: true},
+			},
+		}
+		pkOnlyPlan := &datapb.CompactionPlan{
+			Schema: clusteredSchema,
+			SegmentBinlogs: []*datapb.CompactionSegmentBinlogs{
+				{SegmentID: 1, IsSorted: true, IsSortedByNamespace: false},
+			},
+		}
+		assert.False(t, CanMergeSort(pkOnlyPlan, params))
+
+		compositeSortedPlan := &datapb.CompactionPlan{
+			Schema: clusteredSchema,
+			SegmentBinlogs: []*datapb.CompactionSegmentBinlogs{
+				{SegmentID: 1, IsSorted: false, IsSortedByNamespace: true},
+			},
+		}
+		assert.True(t, CanMergeSort(compositeSortedPlan, params))
+	})
 }
