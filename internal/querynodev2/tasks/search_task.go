@@ -294,10 +294,13 @@ func (t *SearchTask) Execute() (retErr error) {
 	// path calls tr.ElapseSpan() for CostAggregation.ServiceTime — that has a
 	// side effect of resetting tr.last and would steal part of the span if we
 	// measured the reduce metric off tr.
+	storageCostAttributed := false
 	reduceTR := timerecord.NewTimeRecorder("reduce")
 	defer func() {
 		if retErr == nil {
-			t.attributeStorageCost(results)
+			if !storageCostAttributed {
+				t.attributeStorageCost(results)
+			}
 
 			// Measure the full reduction, including materialization and encoding.
 			metrics.QueryNodeReduceLatency.WithLabelValues(
@@ -309,7 +312,9 @@ func (t *SearchTask) Execute() (retErr error) {
 		}
 	}()
 	if preparedChains.l0 == nil && preparedChains.l1 == nil && !searchReq.Plan().HasGroupBy() {
-		return t.executeFastReduce(searchReq, results, metricType, tr, relatedDataSize)
+		var err error
+		storageCostAttributed, err = t.executeFastReduceWithCost(searchReq, results, metricType, tr, relatedDataSize)
+		return err
 	}
 	// Mutates results in place; must run before Arrow export.
 	allSearchCount, err := segcore.PrepareSearchResultsForExport(

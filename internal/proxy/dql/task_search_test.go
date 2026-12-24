@@ -7881,4 +7881,17 @@ func TestSearchTask_SearchRequeryPolicy(t *testing.T) {
 		assert.Contains(t, plan.GetOutputFieldIds(), titleFieldID)
 		assert.Contains(t, plan.GetOutputFieldIds(), int64(100))
 	})
+
+	t.Run("no_non_pk_output_fields_omits_pk_from_plan_output_field_ids", func(t *testing.T) {
+		for _, outFields := range [][]string{nil, {"id"}} {
+			task := buildTask(outFields)
+			task.Nq = 1
+			require.NoError(t, task.initSearchRequest(ctx))
+			require.False(t, task.needRequery)
+
+			plan := &planpb.PlanNode{}
+			require.NoError(t, proto.Unmarshal(task.GetSerializedExprPlan(), plan))
+			assert.Empty(t, plan.GetOutputFieldIds())
+		}
+	})
 }

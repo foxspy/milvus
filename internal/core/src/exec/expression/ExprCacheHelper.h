@@ -75,6 +75,20 @@ class ExprCacheHelper {
     static ColumnVectorPtr
     MoveToColumn(std::shared_ptr<TargetBitmap> result,
                  std::shared_ptr<TargetBitmap> valid) {
+        if (!valid) {
+            struct OwnedAllValidColumn {
+                std::shared_ptr<TargetBitmap> result_owner;
+                ColumnVector column;
+                explicit OwnedAllValidColumn(std::shared_ptr<TargetBitmap> r)
+                    : result_owner(std::move(r)),
+                      column(std::move(*result_owner),
+                             ColumnVector::AllValidTag{}) {
+                }
+            };
+            auto owner =
+                std::make_shared<OwnedAllValidColumn>(std::move(result));
+            return ColumnVectorPtr(owner, &owner->column);
+        }
         struct OwnedColumn {
             std::shared_ptr<TargetBitmap> result_owner;
             std::shared_ptr<TargetBitmap> valid_owner;
@@ -97,11 +111,13 @@ class ExprCacheHelper {
     };
 
     // Return type of the compute lambda: (result_bitmap, valid_bitmap).
-    // Valid bitmap may be all-ones for expressions that don't produce
-    // nullability (e.g. unary comparisons on non-nullable fields).
+    // When valid_all_true is set, valid is omitted on the non-cached path so
+    // non-nullable / null-free columns avoid allocating or scanning a dense
+    // all-ones validity bitmap.
     struct ComputeResult {
         TargetBitmap result;
         TargetBitmap valid;
+        bool valid_all_true = false;
     };
 
     // Try cache; on miss, call `compute`, put result into cache, return.
@@ -183,10 +199,7 @@ class ExprCacheHelper {
 
         const bool cache_can_write = cache_eligible && enable_cache_write;
         if (!cache_can_write) {
-            ComputeResult out = compute();
-            auto result = std::make_shared<TargetBitmap>(std::move(out.result));
-            auto valid = std::make_shared<TargetBitmap>(std::move(out.valid));
-            return {result, valid};
+            return OwnResult(compute());
         }
 
         // Miss: run compute with timing for latency admission.
@@ -196,26 +209,31 @@ class ExprCacheHelper {
                            std::chrono::steady_clock::now() - t0)
                            .count();
 
-        auto result = std::make_shared<TargetBitmap>(std::move(out.result));
-        auto valid = std::make_shared<TargetBitmap>(std::move(out.valid));
+        auto owned = OwnResult(std::move(out));
 
         RunExprCacheBestEffort([&]() {
             auto key = MakeKey(segment, snapshot, expr_signature);
             ExprResCacheManager::Value v;
             v.result =
-                result->is_sparse()
-                    ? std::make_shared<TargetBitmap>(result->clone_dense())
-                    : result;
-            v.valid_result =
-                valid->is_sparse()
-                    ? std::make_shared<TargetBitmap>(valid->clone_dense())
-                    : valid;
+                owned.result->is_sparse()
+                    ? std::make_shared<TargetBitmap>(owned.result->clone_dense())
+                    : owned.result;
+            if (!owned.valid) {
+                bitset::ScopedSparseBitsetPolicySuppression suppress;
+                v.valid_result =
+                    std::make_shared<TargetBitmap>(owned.result->size(), true);
+            } else {
+                v.valid_result = owned.valid->is_sparse()
+                                     ? std::make_shared<TargetBitmap>(
+                                           owned.valid->clone_dense())
+                                     : owned.valid;
+            }
             v.active_count = active_count;
             v.eval_duration_us = eval_us;
             manager->Put(key, v);
         });
 
-        return {result, valid};
+        return owned;
     }
 
  private:
@@ -229,7 +247,9 @@ class ExprCacheHelper {
     static CachedBitmaps
     OwnResult(ComputeResult out) {
         return {std::make_shared<TargetBitmap>(std::move(out.result)),
-                std::make_shared<TargetBitmap>(std::move(out.valid))};
+                out.valid_all_true
+                    ? nullptr
+                    : std::make_shared<TargetBitmap>(std::move(out.valid))};
     }
 
     template <typename ComputeFn>
@@ -344,7 +364,11 @@ class ExprCacheHelper {
                 cache_result =
                     std::make_shared<TargetBitmap>(cache_result->clone_dense());
             }
-            if (cache_valid && cache_valid->is_sparse()) {
+            if (!cache_valid && cache_result) {
+                bitset::ScopedSparseBitsetPolicySuppression suppress;
+                cache_valid = std::make_shared<TargetBitmap>(
+                    cache_result->size(), true);
+            } else if (cache_valid && cache_valid->is_sparse()) {
                 cache_valid =
                     std::make_shared<TargetBitmap>(cache_valid->clone_dense());
             }
@@ -353,7 +377,8 @@ class ExprCacheHelper {
             RunExprCacheBestEffort([&] {
                 if (can_share && current() && coordinator.HasWaiters(handle) &&
                     owned.result->size() == static_cast<size_t>(active_count) &&
-                    owned.valid->size() == static_cast<size_t>(active_count)) {
+                    (!owned.valid ||
+                     owned.valid->size() == static_cast<size_t>(active_count))) {
                     // Reserve only when the shared copy is ready to be made;
                     // computation must not hold budget needed by cache hits.
                     auto lease =

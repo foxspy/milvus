@@ -6466,6 +6466,27 @@ ChunkedSegmentSealedImpl::FillPrimaryKeys(const query::Plan* plan,
 }
 
 bool
+ChunkedSegmentSealedImpl::PrimaryKeyCellsLoaded(const int64_t* seg_offsets,
+                                                size_t size) const {
+    if (size == 0) {
+        return true;
+    }
+    auto snapshot = CapturePublishedState();
+    if (!snapshot || !snapshot->schema) {
+        return false;
+    }
+    auto pk_field_id_opt = snapshot->schema->get_primary_field_id();
+    if (!pk_field_id_opt.has_value()) {
+        return false;
+    }
+    auto column = get_column(snapshot->runtime, pk_field_id_opt.value());
+    if (column == nullptr) {
+        return false;
+    }
+    return column->CellsLoaded(seg_offsets, static_cast<int64_t>(size));
+}
+
+bool
 ChunkedSegmentSealedImpl::FillStringPrimaryKeysIntoArena(
     const int64_t* seg_offsets,
     size_t size,

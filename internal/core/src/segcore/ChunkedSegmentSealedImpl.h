@@ -192,6 +192,9 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                     milvus::OpContext* op_ctx = nullptr) const override;
 
     bool
+    PrimaryKeyCellsLoaded(const int64_t* seg_offsets, size_t size) const;
+
+    bool
     FillStringPrimaryKeysIntoArena(const int64_t* seg_offsets,
                                    size_t size,
                                    std::vector<char>& arena,

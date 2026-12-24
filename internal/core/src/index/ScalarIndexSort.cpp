@@ -134,7 +134,21 @@ ScalarIndexSort<T>::Build(size_t n, const T* values, const bool* valid_data) {
         }
     }
 
-    std::sort(data_.begin(), data_.end());
+    auto sort_cmp = [](const IndexStructure<T>& lhs,
+                       const IndexStructure<T>& rhs) {
+        if (lhs.a_ < rhs.a_) {
+            return true;
+        }
+        if (rhs.a_ < lhs.a_) {
+            return false;
+        }
+        return lhs.idx_ < rhs.idx_;
+    };
+    if constexpr (std::is_floating_point_v<T>) {
+        std::sort(data_.begin(), data_.end());
+    } else {
+        std::sort(data_.begin(), data_.end(), sort_cmp);
+    }
     for (size_t i = 0; i < data_.size(); ++i) {
         idx_to_offsets_[data_[i].idx_] = i;
     }
@@ -143,6 +157,7 @@ ScalarIndexSort<T>::Build(size_t n, const T* values, const bool* valid_data) {
     is_built_ = true;
 
     setup_data_pointers();
+    FinalizeIndexMetadata();
     ComputeByteSize();
 }
 
@@ -180,7 +195,17 @@ ScalarIndexSort<T>::BuildWithFieldData(
             offset++;
         }
     }
-    std::sort(data_.begin(), data_.end());
+    if constexpr (std::is_floating_point_v<T>) {
+        std::sort(data_.begin(), data_.end());
+    } else {
+        std::sort(data_.begin(),
+                  data_.end(),
+                  [](const IndexStructure<T>& lhs,
+                     const IndexStructure<T>& rhs) {
+                      return (lhs.a_ < rhs.a_) ||
+                             (lhs.a_ == rhs.a_ && lhs.idx_ < rhs.idx_);
+                  });
+    }
     idx_to_offsets_.resize(total_num_rows_);
     for (size_t i = 0; i < length; ++i) {
         // TODO: there is an existing bug here, data_[i].idx_ is out of range, should be fixed
@@ -194,6 +219,7 @@ ScalarIndexSort<T>::BuildWithFieldData(
     is_built_ = true;
 
     setup_data_pointers();
+    FinalizeIndexMetadata();
     ComputeByteSize();
 }
 
@@ -239,7 +265,17 @@ ScalarIndexSort<T>::BuildWithArrayDataNested(
             }
         }
     }
-    std::sort(data_.begin(), data_.end());
+    if constexpr (std::is_floating_point_v<T>) {
+        std::sort(data_.begin(), data_.end());
+    } else {
+        std::sort(data_.begin(),
+                  data_.end(),
+                  [](const IndexStructure<T>& lhs,
+                     const IndexStructure<T>& rhs) {
+                      return (lhs.a_ < rhs.a_) ||
+                             (lhs.a_ == rhs.a_ && lhs.idx_ < rhs.idx_);
+                  });
+    }
     idx_to_offsets_.resize(total_num_rows_);
     for (size_t i = 0; i < total_num_rows_; ++i) {
         idx_to_offsets_[data_[i].idx_] = i;
@@ -249,6 +285,7 @@ ScalarIndexSort<T>::BuildWithArrayDataNested(
     is_built_ = true;
 
     setup_data_pointers();
+    FinalizeIndexMetadata();
     ComputeByteSize();
 }
 
@@ -428,6 +465,7 @@ ScalarIndexSort<T>::LoadWithoutAssemble(const BinarySet& index_binary,
     idx_to_offsets_size_ = idx_to_offsets_.size();
 
     is_built_ = true;
+    FinalizeIndexMetadata();
     ComputeByteSize();
 
     LOG_INFO("load ScalarIndexSort done, field_id: {}, is_mmap:{}",
@@ -463,7 +501,67 @@ ScalarIndexSort<T>::Load(milvus::tracer::TraceContext ctx,
     LoadWithoutAssemble(binary_set, config);
 }
 
+template <typename T>
+void
+ScalarIndexSort<T>::FinalizeIndexMetadata() {
+    has_null_ = (size_ < total_num_rows_);
+    block_values_.clear();
+    is_value_partitioned_identity_ = false;
+    if constexpr (std::is_same_v<T, bool>) {
+        return;
+    } else {
+        if (size_ == 0 || data_ptr_ == nullptr) {
+            return;
+        }
+        const bool bounds_valid =
+            !std::is_floating_point_v<T> ||
+            (!(data_ptr_[0].a_ != data_ptr_[0].a_) &&
+             !(data_ptr_[size_ - 1].a_ != data_ptr_[size_ - 1].a_));
+        if (bounds_valid && size_ > (kGuideBlockSize * 2)) {
+            const size_t num_blocks =
+                (size_ + kGuideBlockSize - 1) >> kGuideBlockShift;
+            block_values_.resize(num_blocks);
+            for (size_t b = 0; b < num_blocks; ++b) {
+                block_values_[b] = data_ptr_[b << kGuideBlockShift].a_;
+            }
+        }
+        if (!has_null_ && !is_nested_index_ && bounds_valid) {
+            bool identity_groups = true;
+            size_t g_start = 0;
+            while (g_start < size_) {
+                const T val = data_ptr_[g_start].a_;
+                if constexpr (std::is_floating_point_v<T>) {
+                    if (val != val) {
+                        identity_groups = false;
+                        break;
+                    }
+                }
+                int32_t min_idx = data_ptr_[g_start].idx_;
+                int32_t max_idx = min_idx;
+                size_t g_end = g_start + 1;
+                while (g_end < size_ && data_ptr_[g_end].a_ == val) {
+                    const int32_t cur_idx = data_ptr_[g_end].idx_;
+                    min_idx = std::min(min_idx, cur_idx);
+                    max_idx = std::max(max_idx, cur_idx);
+                    ++g_end;
+                }
+                if (min_idx < 0 ||
+                    static_cast<size_t>(min_idx) != g_start ||
+                    static_cast<size_t>(max_idx) != g_end - 1) {
+                    identity_groups = false;
+                    break;
+                }
+                g_start = g_end;
+            }
+            is_value_partitioned_identity_ = identity_groups;
+        }
+    }
+}
+
 namespace {
+
+constexpr size_t kScalarGuideBlockShift = 6;
+constexpr size_t kScalarGuideBlockSize = size_t{1} << kScalarGuideBlockShift;
 
 template <typename T>
 ALWAYS_INLINE const IndexStructure<T>*
@@ -487,9 +585,86 @@ FindEqualRangeEnd(const IndexStructure<T>* lb,
     return std::upper_bound(step_lo, step_hi, IndexStructure<T>(val));
 }
 
+template <typename T>
+ALWAYS_INLINE const IndexStructure<T>*
+GuidedLowerBound(const IndexStructure<T>* idx_base,
+                 const T* guide,
+                 const IndexStructure<T>* idx_lo,
+                 const IndexStructure<T>* idx_hi,
+                 const T val) {
+    const size_t lo_pos = static_cast<size_t>(idx_lo - idx_base);
+    const size_t hi_pos = static_cast<size_t>(idx_hi - idx_base);
+    if (!guide || hi_pos - lo_pos <= (kScalarGuideBlockSize * 2)) {
+        return std::lower_bound(idx_lo, idx_hi, IndexStructure<T>(val));
+    }
+    const size_t first_blk =
+        (lo_pos + kScalarGuideBlockSize - 1) >> kScalarGuideBlockShift;
+    const size_t end_blk = ((hi_pos - 1) >> kScalarGuideBlockShift) + 1;
+    const size_t b = static_cast<size_t>(
+        std::lower_bound(guide + first_blk, guide + end_blk, val) - guide);
+    if (b == first_blk) {
+        return std::lower_bound(idx_base + lo_pos,
+                                idx_base + (first_blk << kScalarGuideBlockShift),
+                                IndexStructure<T>(val));
+    }
+    if (b < end_blk) {
+        return std::lower_bound(
+            idx_base + ((b - 1) << kScalarGuideBlockShift) + 1,
+            idx_base + (b << kScalarGuideBlockShift),
+            IndexStructure<T>(val));
+    }
+    return std::lower_bound(
+        idx_base + ((end_blk - 1) << kScalarGuideBlockShift) + 1,
+        idx_base + hi_pos,
+        IndexStructure<T>(val));
+}
+
+template <typename T>
+ALWAYS_INLINE const IndexStructure<T>*
+GuidedEqualRangeEnd(const IndexStructure<T>* idx_base,
+                    const T* guide,
+                    const IndexStructure<T>* lb,
+                    const IndexStructure<T>* idx_hi,
+                    const T val) {
+    auto step_lo = lb + 1;
+    if (step_lo == idx_hi || step_lo->a_ != val) {
+        return step_lo;
+    }
+    if (!guide) {
+        return FindEqualRangeEnd(lb, idx_hi, val);
+    }
+    const size_t step_pos = static_cast<size_t>(step_lo - idx_base);
+    const size_t hi_pos = static_cast<size_t>(idx_hi - idx_base);
+    const size_t next_blk = (step_pos >> kScalarGuideBlockShift) + 1;
+    const size_t end_blk = ((hi_pos - 1) >> kScalarGuideBlockShift) + 1;
+    if (next_blk >= end_blk || guide[next_blk] != val) {
+        const size_t clamp_hi =
+            std::min(next_blk << kScalarGuideBlockShift, hi_pos);
+        return std::upper_bound(
+            step_lo + 1, idx_base + clamp_hi, IndexStructure<T>(val));
+    }
+    size_t blk_lo = next_blk;
+    size_t step = 1;
+    while (end_blk - blk_lo > step && guide[blk_lo + step] == val) {
+        blk_lo += step;
+        step <<= 1;
+    }
+    const size_t blk_hi =
+        (end_blk - blk_lo > step) ? (blk_lo + step + 1) : end_blk;
+    const size_t ub_blk = static_cast<size_t>(
+        std::upper_bound(guide + blk_lo + 1, guide + blk_hi, val) - guide);
+    const size_t final_lo = ((ub_blk - 1) << kScalarGuideBlockShift) + 1;
+    const size_t final_hi =
+        (ub_blk < end_blk) ? (ub_blk << kScalarGuideBlockShift) : hi_pos;
+    return std::upper_bound(
+        idx_base + final_lo, idx_base + final_hi, IndexStructure<T>(val));
+}
+
 template <typename T, bool BoundsValid, typename EmitFn>
 void
-SearchSortedValuesRecursive(const IndexStructure<T>* idx_lo,
+SearchSortedValuesRecursive(const IndexStructure<T>* idx_base,
+                            const T* guide,
+                            const IndexStructure<T>* idx_lo,
                             const IndexStructure<T>* idx_hi,
                             const T* vals,
                             size_t val_lo,
@@ -504,17 +679,22 @@ SearchSortedValuesRecursive(const IndexStructure<T>* idx_lo,
         }
         const size_t val_mid = val_lo + ((val_hi - val_lo) >> 1);
         const T mid_val = vals[val_mid];
-        const auto lb =
-            std::lower_bound(idx_lo, idx_hi, IndexStructure<T>(mid_val));
+        const auto lb = BoundsValid ? GuidedLowerBound(
+                                          idx_base, guide, idx_lo, idx_hi, mid_val)
+                                    : std::lower_bound(
+                                          idx_lo, idx_hi, IndexStructure<T>(mid_val));
         auto right_idx_lo = lb;
         const bool matched = (lb != idx_hi && lb->a_ == mid_val);
         if (matched) {
-            right_idx_lo = FindEqualRangeEnd(lb, idx_hi, mid_val);
+            right_idx_lo =
+                BoundsValid
+                    ? GuidedEqualRangeEnd(idx_base, guide, lb, idx_hi, mid_val)
+                    : FindEqualRangeEnd(lb, idx_hi, mid_val);
         }
 
         if (val_lo < val_mid && idx_lo < lb) {
             SearchSortedValuesRecursive<T, BoundsValid>(
-                idx_lo, lb, vals, val_lo, val_mid, emit);
+                idx_base, guide, idx_lo, lb, vals, val_lo, val_mid, emit);
         }
         if (matched) {
             emit(lb, right_idx_lo);
@@ -528,6 +708,7 @@ template <typename T, typename EmitFn>
 void
 ForEachMatchingScalarRange(const IndexStructure<T>* idx_begin,
                            const IndexStructure<T>* idx_end,
+                           const void* raw_guide,
                            const size_t n,
                            const T* values,
                            EmitFn&& emit) {
@@ -563,6 +744,8 @@ ForEachMatchingScalarRange(const IndexStructure<T>* idx_begin,
                                   (!(idx_begin->a_ != idx_begin->a_) &&
                                    !((idx_end - 1)->a_ != (idx_end - 1)->a_));
 
+        const T* guide = bounds_valid ? static_cast<const T*>(raw_guide) : nullptr;
+
         if (n == 1) {
             const T val = values[0];
             if constexpr (std::is_floating_point_v<T>) {
@@ -575,9 +758,15 @@ ForEachMatchingScalarRange(const IndexStructure<T>* idx_begin,
                 return;
             }
             const auto lb =
-                std::lower_bound(idx_begin, idx_end, IndexStructure<T>(val));
+                bounds_valid
+                    ? GuidedLowerBound(idx_begin, guide, idx_begin, idx_end, val)
+                    : std::lower_bound(
+                          idx_begin, idx_end, IndexStructure<T>(val));
             if (lb != idx_end && lb->a_ == val) {
-                const auto ub = FindEqualRangeEnd(lb, idx_end, val);
+                const auto ub =
+                    bounds_valid
+                        ? GuidedEqualRangeEnd(idx_begin, guide, lb, idx_end, val)
+                        : FindEqualRangeEnd(lb, idx_end, val);
                 emit(lb, ub);
             }
             return;
@@ -655,10 +844,10 @@ ForEachMatchingScalarRange(const IndexStructure<T>* idx_begin,
                     sorted_vals);
             }
             SearchSortedValuesRecursive<T, true>(
-                idx_begin, idx_end, sorted_vals, val_lo, val_hi, emit);
+                idx_begin, guide, idx_begin, idx_end, sorted_vals, val_lo, val_hi, emit);
         } else {
             SearchSortedValuesRecursive<T, false>(
-                idx_begin, idx_end, sorted_vals, val_lo, val_hi, emit);
+                idx_begin, nullptr, idx_begin, idx_end, sorted_vals, val_lo, val_hi, emit);
         }
     }
 }
@@ -670,12 +859,23 @@ const TargetBitmap
 ScalarIndexSort<T>::In(const size_t n, const T* values) {
     AssertInfo(is_built_, "index has not been built");
     TargetBitmap bitset(Count());
-    ForEachMatchingScalarRange(
-        begin(), end(), n, values, [&](auto lb, auto ub) {
-            for (; lb < ub; ++lb) {
-                bitset[lb->idx_] = true;
-            }
-        });
+    const void* raw_guide =
+        block_values_.empty() ? nullptr : block_values_.data();
+    if (is_value_partitioned_identity_) {
+        ForEachMatchingScalarRange(
+            begin(), end(), raw_guide, n, values, [&](auto lb, auto ub) {
+                bitset.set(static_cast<size_t>(lb - begin()),
+                           static_cast<size_t>(ub - lb),
+                           true);
+            });
+    } else {
+        ForEachMatchingScalarRange(
+            begin(), end(), raw_guide, n, values, [&](auto lb, auto ub) {
+                for (; lb < ub; ++lb) {
+                    bitset[lb->idx_] = true;
+                }
+            });
+    }
     return bitset;
 }
 
@@ -685,12 +885,23 @@ ScalarIndexSort<T>::NotIn(const size_t n, const T* values) {
     AssertInfo(is_built_, "index has not been built");
     // NotIn must keep null rows false, so start from the validity bitmap.
     auto bitset = valid_bitset_.clone();
-    ForEachMatchingScalarRange(
-        begin(), end(), n, values, [&](auto lb, auto ub) {
-            for (; lb < ub; ++lb) {
-                bitset[lb->idx_] = false;
-            }
-        });
+    const void* raw_guide =
+        block_values_.empty() ? nullptr : block_values_.data();
+    if (is_value_partitioned_identity_) {
+        ForEachMatchingScalarRange(
+            begin(), end(), raw_guide, n, values, [&](auto lb, auto ub) {
+                bitset.set(static_cast<size_t>(lb - begin()),
+                           static_cast<size_t>(ub - lb),
+                           false);
+            });
+    } else {
+        ForEachMatchingScalarRange(
+            begin(), end(), raw_guide, n, values, [&](auto lb, auto ub) {
+                for (; lb < ub; ++lb) {
+                    bitset[lb->idx_] = false;
+                }
+            });
+    }
     return bitset;
 }
 
@@ -1087,6 +1298,7 @@ ScalarIndexSort<T>::LoadEntries(storage::IndexEntryReader& reader,
     }
 
     is_built_ = true;
+    FinalizeIndexMetadata();
     ComputeByteSize();
 
     LOG_DEBUG("LoadEntries ScalarIndexSort done, field_id: {}, is_mmap:{}",

@@ -116,6 +116,8 @@ PrepareSearchResultsForExport(CTraceContext c_trace,
 // Caller supplies a zero-initialized result and releases it with FreeFastReduceResult.
 typedef struct {
     int64_t all_search_count;
+    int64_t scanned_remote_bytes;
+    int64_t scanned_total_bytes;
     bool is_string_pk;
     bool element_level;
     bool has_target_entries;

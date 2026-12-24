@@ -1845,9 +1845,37 @@ FillFastCandidatePKs(
             }
         }
     };
+    auto all_pk_cells_resident = [&]() -> bool {
+        std::vector<int64_t> check_offsets;
+        for (size_t i = 0; i < batches.size(); ++i) {
+            if (batches[i].empty()) {
+                continue;
+            }
+            auto* seg = static_cast<milvus::segcore::SegmentInterface*>(
+                original[i]->segment_);
+            auto* sealed = dynamic_cast<
+                const milvus::segcore::ChunkedSegmentSealedImpl*>(seg);
+            if (sealed == nullptr) {
+                if (seg != nullptr && seg->type() == SegmentType::Growing) {
+                    continue;
+                }
+                return false;
+            }
+            check_offsets.resize(batches[i].size());
+            for (size_t j = 0; j < batches[i].size(); ++j) {
+                check_offsets[j] = batches[i][j]->offset;
+            }
+            if (!sealed->PrimaryKeyCellsLoaded(check_offsets.data(),
+                                               check_offsets.size())) {
+                return false;
+            }
+        }
+        return true;
+    };
     if (active_segments <= 1 ||
-        (!milvus::cachinglayer::Manager::GetInstance().isEvictionEnabled() &&
-         rows < milvus::segcore::kSearchFanoutMinRows)) {
+        (rows < milvus::segcore::kSearchFanoutMinRows &&
+         (!milvus::cachinglayer::Manager::GetInstance().isEvictionEnabled() ||
+          all_pk_cells_resident()))) {
         for (size_t i = 0; i < batches.size(); ++i) {
             if (!batches[i].empty()) {
                 fill(i, batches[i]);
@@ -2153,6 +2181,14 @@ ReduceSearchResultsFast(CTraceContext trace,
                 SelectFastWinners(query, out->is_string_pk);
             }
         }
+        int64_t total_remote_bytes = 0;
+        int64_t total_scanned_bytes = 0;
+        for (const auto* sr : original) {
+            total_remote_bytes += sr->search_storage_cost_.scanned_remote_bytes;
+            total_scanned_bytes += sr->search_storage_cost_.scanned_total_bytes;
+        }
+        out->scanned_remote_bytes = total_remote_bytes;
+        out->scanned_total_bytes = total_scanned_bytes;
         PackFastResult(queries, *out);
         guard.dismiss();
         return milvus::SuccessCStatus();

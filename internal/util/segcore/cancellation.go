@@ -30,35 +30,30 @@ import (
 )
 
 // CancellationGuard manages a C cancellation source with proper lifecycle management.
-// It monitors context cancellation and propagates it to the C layer, ensuring
-// proper cleanup to prevent use-after-free issues.
+// Uses context.AfterFunc so normal (uncanceled) calls incur zero goroutine or channel allocations.
 type CancellationGuard struct {
-	source C.CLoadCancellationSource
-	wg     sync.WaitGroup
-	done   chan struct{}
+	mu       sync.Mutex
+	source   C.CLoadCancellationSource
+	released bool
+	stop     func() bool
 }
 
 // NewCancellationGuard creates a new CancellationGuard that monitors the provided
 // context for cancellation and propagates it to the C layer.
 func NewCancellationGuard(ctx context.Context) *CancellationGuard {
 	source := C.NewLoadCancellationSource()
-	done := make(chan struct{})
-
 	guard := &CancellationGuard{
 		source: source,
-		done:   done,
 	}
-
-	guard.wg.Add(1)
-	go func() {
-		defer guard.wg.Done()
-		select {
-		case <-ctx.Done():
-			C.CancelLoadCancellationSource(source)
-		case <-done:
-		}
-	}()
-
+	if ctx != nil && ctx.Done() != nil {
+		guard.stop = context.AfterFunc(ctx, func() {
+			guard.mu.Lock()
+			defer guard.mu.Unlock()
+			if !guard.released {
+				C.CancelLoadCancellationSource(guard.source)
+			}
+		})
+	}
 	return guard
 }
 
@@ -67,11 +62,19 @@ func (g *CancellationGuard) Source() unsafe.Pointer {
 	return unsafe.Pointer(g.source)
 }
 
-// Close releases the cancellation guard resources.
-// It signals the monitoring goroutine to stop and waits for it to complete
-// before releasing the C resources, preventing use-after-free.
+// Close releases the cancellation guard resources, synchronizing with any
+// concurrent cancellation callback to prevent use-after-free.
 func (g *CancellationGuard) Close() {
-	close(g.done)
-	g.wg.Wait()
-	C.ReleaseLoadCancellationSource(g.source)
+	if g.stop != nil {
+		g.stop()
+	}
+	g.mu.Lock()
+	if g.released {
+		g.mu.Unlock()
+		return
+	}
+	g.released = true
+	source := g.source
+	g.mu.Unlock()
+	C.ReleaseLoadCancellationSource(source)
 }

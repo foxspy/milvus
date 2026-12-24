@@ -12,6 +12,9 @@
 #pragma once
 
 #include <stdlib.h>
+#include <atomic>
+#include <chrono>
+#include <mutex>
 #include <common/EasyAssert.h>
 #include <folly/CancellationToken.h>
 #include <folly/futures/Future.h>
@@ -254,6 +257,30 @@ class Future : public IFuture {
         return future;
     }
 
+    /// @brief Fan out `num_tasks` non-blocking tasks onto `executor` under one
+    /// shared Future/CancellationSource and resolve with `finalize_fn()` once
+    /// the last task completes. Never blocks an executor thread waiting on
+    /// sibling tasks, preventing thread-pool starvation deadlocks.
+    template <typename TaskFn, typename FinalizeFn>
+    static std::unique_ptr<Future<R>>
+    asyncBatch(folly::Executor::KeepAlive<> executor,
+               int priority,
+               size_t num_tasks,
+               TaskFn&& task_fn,
+               FinalizeFn&& finalize_fn,
+               PoolType pool_type = PoolType::kSearch) noexcept {
+        AssertInfo(num_tasks > 0, "asyncBatch requires num_tasks > 0");
+        auto future = std::make_unique<Future<R>>(pool_type);
+        future->setInterruptHandler();
+        future->registerConsumeCallback();
+        future->asyncProduceBatch(executor,
+                                  priority,
+                                  num_tasks,
+                                  std::forward<TaskFn>(task_fn),
+                                  std::forward<FinalizeFn>(finalize_fn));
+        return future;
+    }
+
     /// use `async`.
     explicit Future(PoolType pool_type = PoolType::kSearch)
         : metrics_(pool_type),
@@ -368,6 +395,108 @@ class Future : public IFuture {
         auto thenRunner = [promise = promise_, runner = std::move(runner)](
                               auto&&) { promise->setWith(std::move(runner)); };
         folly::makeSemiFuture().via(executor, priority).then(thenRunner);
+    }
+
+    template <typename TaskFn, typename FinalizeFn>
+    void
+    asyncProduceBatch(folly::Executor::KeepAlive<> executor,
+                      int priority,
+                      size_t num_tasks,
+                      TaskFn&& task_fn,
+                      FinalizeFn&& finalize_fn) {
+        struct BatchState {
+            std::atomic<size_t> started{0};
+            std::atomic<size_t> remaining;
+            std::atomic<bool> any_executed{false};
+            std::atomic<bool> has_error{false};
+            std::mutex err_mutex;
+            folly::exception_wrapper first_error;
+            folly::CancellationSource cancel_source;
+            std::decay_t<TaskFn> task_fn;
+            std::decay_t<FinalizeFn> finalize_fn;
+            std::shared_ptr<folly::SharedPromise<R*>> promise;
+            Future<R>* owner;
+
+            BatchState(size_t n,
+                       folly::CancellationSource cs,
+                       TaskFn&& tf,
+                       FinalizeFn&& ff,
+                       std::shared_ptr<folly::SharedPromise<R*>> p,
+                       Future<R>* o)
+                : remaining(n),
+                  cancel_source(std::move(cs)),
+                  task_fn(std::forward<TaskFn>(tf)),
+                  finalize_fn(std::forward<FinalizeFn>(ff)),
+                  promise(std::move(p)),
+                  owner(o) {
+            }
+        };
+
+        auto state = std::make_shared<BatchState>(
+            num_tasks,
+            cancellation_source_,
+            std::forward<TaskFn>(task_fn),
+            std::forward<FinalizeFn>(finalize_fn),
+            promise_,
+            this);
+
+        for (size_t i = 0; i < num_tasks; ++i) {
+            folly::makeSemiFuture().via(executor, priority).then([state, i](auto&&) {
+                auto token = state->cancel_source.getToken();
+                try {
+                    if (token.isCancellationRequested()) {
+                        throw folly::FutureCancellation();
+                    }
+                    if (state->started.fetch_add(1, std::memory_order_acq_rel) ==
+                        0) {
+                        state->owner->metrics_.startExecute();
+                        state->any_executed.store(true,
+                                                  std::memory_order_release);
+                    }
+                    state->task_fn(i, token);
+                } catch (...) {
+                    auto ew =
+                        folly::exception_wrapper(std::current_exception());
+                    std::lock_guard<std::mutex> lk(state->err_mutex);
+                    if (!state->has_error.load(std::memory_order_relaxed)) {
+                        state->first_error = std::move(ew);
+                        state->has_error.store(true, std::memory_order_release);
+                        state->cancel_source.requestCancellation();
+                    }
+                }
+
+                if (state->remaining.fetch_sub(1, std::memory_order_acq_rel) ==
+                    1) {
+                    const bool executed =
+                        state->any_executed.load(std::memory_order_acquire);
+                    if (executed) {
+                        state->owner->metrics_.executeDone();
+                    } else {
+                        state->owner->metrics_.withEarlyCancel();
+                    }
+                    if (state->has_error.load(std::memory_order_acquire) &&
+                        executed) {
+                        state->first_error.handle(
+                            [&](const folly::FutureCancellation&) {
+                                state->owner->metrics_.withDuringCancel();
+                            },
+                            [&](const milvus::SegcoreError& e) {
+                                if (e.get_error_code() ==
+                                    milvus::ErrorCode::FollyCancel) {
+                                    state->owner->metrics_.withDuringCancel();
+                                }
+                            },
+                            [&](...) {});
+                    }
+                    state->promise->setWith([state]() -> R* {
+                        if (state->has_error.load(std::memory_order_acquire)) {
+                            state->first_error.throw_exception();
+                        }
+                        return state->finalize_fn();
+                    });
+                }
+            });
+        }
     }
 
     /// @brief async consume the result of the future.

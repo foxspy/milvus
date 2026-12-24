@@ -337,7 +337,7 @@ func resolveGroupSizeFromMetadata(metadata []segcore.SearchResultMetadata) int64
 // proportionally to NQ. Must run AFTER every slice's Late Mat finishes —
 // FillOutputFieldsOrdered accumulates bytes on the C++ SearchResult, so
 // GetMetadata().StorageCost is only final after late mat completes.
-func (t *SearchTask) attributeStorageCost(results []*segments.SearchResult) {
+func (t *SearchTask) attributeStorageCostTotal(totalCost segcore.StorageCost) {
 	var totalNq int64
 	for _, n := range t.originNqs {
 		totalNq += n
@@ -345,18 +345,22 @@ func (t *SearchTask) attributeStorageCost(results []*segments.SearchResult) {
 	if totalNq == 0 {
 		return
 	}
-	var totalCost segcore.StorageCost
-	for _, r := range results {
-		c := r.GetMetadata().StorageCost
-		totalCost.ScannedRemoteBytes += c.ScannedRemoteBytes
-		totalCost.ScannedTotalBytes += c.ScannedTotalBytes
-	}
 	for i, sliceNq := range t.originNqs {
 		task := t.subTaskAt(i)
 		ratio := float64(sliceNq) / float64(totalNq)
 		task.result.ScannedRemoteBytes = int64(float64(totalCost.ScannedRemoteBytes) * ratio)
 		task.result.ScannedTotalBytes = int64(float64(totalCost.ScannedTotalBytes) * ratio)
 	}
+}
+
+func (t *SearchTask) attributeStorageCost(results []*segments.SearchResult) {
+	var totalCost segcore.StorageCost
+	for _, r := range results {
+		c := r.GetMetadata().StorageCost
+		totalCost.ScannedRemoteBytes += c.ScannedRemoteBytes
+		totalCost.ScannedTotalBytes += c.ScannedTotalBytes
+	}
+	t.attributeStorageCostTotal(totalCost)
 }
 
 func (t *SearchTask) marshalReducedResult(
@@ -400,14 +404,19 @@ func (t *SearchTask) materializeAndAssignResult(
 }
 
 func (t *SearchTask) executeFastReduce(req *segcore.SearchRequest, results []*segments.SearchResult, metricType string, tr *timerecord.TimeRecorder, relatedDataSize int64) error {
+	_, err := t.executeFastReduceWithCost(req, results, metricType, tr, relatedDataSize)
+	return err
+}
+
+func (t *SearchTask) executeFastReduceWithCost(req *segcore.SearchRequest, results []*segments.SearchResult, metricType string, tr *timerecord.TimeRecorder, relatedDataSize int64) (bool, error) {
 	reduced, err := segcore.ReduceSearchResultsFast(t.ctx, req.Plan(), req.PlaceholderGroup(), results, t.originNqs, t.originTopks)
 	if err != nil {
-		return err
+		return false, err
 	}
 	var q, row int64
 	for i, nq := range t.originNqs {
 		if err := t.ctx.Err(); err != nil {
-			return err
+			return false, err
 		}
 		topks := reduced.Topks[q : q+nq : q+nq]
 		end := row
@@ -433,16 +442,20 @@ func (t *SearchTask) executeFastReduce(req *segcore.SearchRequest, results []*se
 		}
 		if reduced.HasTargetEntries {
 			if err := lateMaterializeOutputFieldsOrdered(t.ctx, results, req.Plan(), reduced.SegIndices[row:end], reduced.SegOffsets[row:end], data); err != nil {
-				return err
+				return false, err
 			}
 		}
 		if err := t.encodeAndAssignReducedResult(i, data, metricType, tr, relatedDataSize); err != nil {
-			return err
+			return false, err
 		}
 		row = end
 		q += nq
 	}
-	return nil
+	if !reduced.HasTargetEntries {
+		t.attributeStorageCostTotal(reduced.StorageCost)
+		return true, nil
+	}
+	return false, nil
 }
 
 func (t *SearchTask) encodeAndAssignReducedResult(

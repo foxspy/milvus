@@ -2197,7 +2197,30 @@ class Bitset
     set_range_impl(const size_t bit_idx_start,
                    const size_t size,
                    const bool value) {
+        if (size == 0) {
+            return;
+        }
         range_checker::le(bit_idx_start + size, Size);
+        if (sparse_ && value != sparse_->default_bit) {
+            const int32_t first_id = static_cast<int32_t>(bit_idx_start);
+            if (sparse_->exceptions.empty() ||
+                first_id > sparse_->exceptions.back()) {
+                if (sparse_->exceptions.size() + size <=
+                    sparse_->exception_cap) {
+                    const size_t old_n = sparse_->exceptions.size();
+                    sparse_->exceptions.resize(old_n + size);
+                    int32_t* dst = sparse_->exceptions.data() + old_n;
+                    for (size_t k = 0; k < size; ++k) {
+                        dst[k] = first_id + static_cast<int32_t>(k);
+                    }
+                    return;
+                }
+                EnsureDense("threshold_exceeded");
+                auto* raw = reinterpret_cast<data_type*>(Data.data());
+                policy_type::op_fill(raw, bit_idx_start, size, value);
+                return;
+            }
+        }
         EnsureDense("interface_fallback:set_range");
         auto* raw = reinterpret_cast<data_type*>(Data.data());
         policy_type::op_fill(raw, bit_idx_start, size, value);

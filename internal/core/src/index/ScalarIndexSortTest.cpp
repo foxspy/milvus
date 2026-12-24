@@ -169,3 +169,80 @@ TEST(StlSortIndexTest, MmapByteSizeCountsValidBitsetOnce) {
 
 // V2 compat test removed: kScalarIndexUseV3 flag deleted,
 // Upload()/Load() now always route to V3 paths.
+
+TEST(StlSortIndexTest, GuidedLargeInSortedAndUnsortedAndHasNull) {
+    constexpr size_t kRows = 5000;
+    // Physically sorted values with varying group sizes (1, 17, 130 rows) to
+    // exercise block_values_ L2 guide, galloping across >64-row blocks, and
+    // is_value_partitioned_identity_ contiguous sparse range emission.
+    std::vector<int64_t> sorted_data;
+    sorted_data.reserve(kRows);
+    int64_t cur_val = 10;
+    while (sorted_data.size() < kRows) {
+        const size_t run = (cur_val % 30 == 0) ? 135 : ((cur_val % 20 == 0) ? 1 : 17);
+        const size_t take = std::min(run, kRows - sorted_data.size());
+        sorted_data.insert(sorted_data.end(), take, cur_val);
+        cur_val += 10;
+    }
+
+    auto sorted_idx = std::make_shared<index::ScalarIndexSort<int64_t>>(
+        CreateScalarSortTestFileManagerContext());
+    sorted_idx->Build(sorted_data.size(), sorted_data.data());
+    EXPECT_FALSE(sorted_idx->HasNull());
+
+    // Round-trip through V3 LoadUnified (mmap=true) to verify LoadEntries metadata.
+    auto uploaded = sorted_idx->UploadUnified({});
+    auto loaded_sorted = std::make_shared<index::ScalarIndexSort<int64_t>>(
+        CreateScalarSortTestFileManagerContext());
+    Config load_cfg;
+    load_cfg[milvus::index::ENABLE_MMAP] = true;
+    load_cfg[milvus::LOAD_PRIORITY] = milvus::proto::common::LoadPriority::HIGH;
+    load_cfg["index_files"] = uploaded->GetIndexFiles();
+    loaded_sorted->LoadUnified(load_cfg);
+    EXPECT_FALSE(loaded_sorted->HasNull());
+
+    std::vector<int64_t> query_vals = {
+        -100, 10, 20, 30, 150, 300, 305, 900, 1500, 999999};
+    {
+        milvus::bitset::ScopedSparseBitsetPolicy scope(kRows, 2000, 1);
+        auto bm = loaded_sorted->In(query_vals.size(), query_vals.data());
+        EXPECT_TRUE(bm.is_sparse());
+        for (size_t i = 0; i < kRows; ++i) {
+            const bool want = std::find(query_vals.begin(),
+                                        query_vals.end(),
+                                        sorted_data[i]) != query_vals.end();
+            ASSERT_EQ(bm[i], want) << "mismatch at row " << i;
+        }
+    }
+
+    auto not_in_bm = loaded_sorted->NotIn(query_vals.size(), query_vals.data());
+    for (size_t i = 0; i < kRows; ++i) {
+        const bool want = std::find(query_vals.begin(),
+                                    query_vals.end(),
+                                    sorted_data[i]) == query_vals.end();
+        ASSERT_EQ(not_in_bm[i], want) << "NotIn mismatch at row " << i;
+    }
+
+    // Unsorted + nullable index exercises non-identity guided search and HasNull()==true.
+    std::vector<int64_t> unsorted_data = sorted_data;
+    for (size_t i = 0; i + 1 < kRows; i += 3) {
+        std::swap(unsorted_data[i], unsorted_data[kRows - 1 - i]);
+    }
+    std::vector<uint8_t> valid_u8(kRows, 1);
+    valid_u8[7] = 0;
+    valid_u8[1024] = 0;
+    auto nullable_idx = std::make_shared<index::ScalarIndexSort<int64_t>>(
+        CreateScalarSortTestFileManagerContext());
+    nullable_idx->Build(unsorted_data.size(),
+                        unsorted_data.data(),
+                        reinterpret_cast<const bool*>(valid_u8.data()));
+    EXPECT_TRUE(nullable_idx->HasNull());
+    auto bm_unsorted = nullable_idx->In(query_vals.size(), query_vals.data());
+    for (size_t i = 0; i < kRows; ++i) {
+        const bool want =
+            valid_u8[i] && (std::find(query_vals.begin(),
+                                      query_vals.end(),
+                                      unsorted_data[i]) != query_vals.end());
+        ASSERT_EQ(bm_unsorted[i], want) << "unsorted mismatch at row " << i;
+    }
+}

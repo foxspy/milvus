@@ -498,6 +498,7 @@ class SegmentExpr : public Expr {
         is_native_list_array_ = field_meta.get_data_type() == DataType::ARRAY &&
                                 field_meta.is_native_list_array();
         is_nested_array_field_ = field_meta.is_nested_array();
+        is_field_nullable_ = field_meta.is_nullable();
         is_element_nullable_ = field_meta.is_element_nullable();
 
         if (schema->get_primary_field_id().has_value() &&
@@ -2733,13 +2734,24 @@ class SegmentExpr : public Expr {
                 [&]() -> ExprCacheHelper::ComputeResult {
                     TargetBitmap res = func(index_ptr, values...);
 
+                    const bool schema_non_nullable =
+                        !is_field_nullable_ &&
+                        field_type_ != DataType::JSON &&
+                        field_type_ != DataType::ARRAY &&
+                        !cached_is_nested_index_;
+                    const bool index_non_null =
+                        !cached_is_nested_index_ && !index_ptr->HasNull();
+                    if (schema_non_nullable || index_non_null) {
+                        return {std::move(res), TargetBitmap{}, true};
+                    }
+
                     TargetBitmap valid_res;
                     if (cached_is_nested_index_ && func_returns_row_level) {
                         valid_res = GetFieldRowValidity(active_count_);
                     } else {
                         valid_res = index_ptr->IsNotNull();
                     }
-                    return {std::move(res), std::move(valid_res)};
+                    return {std::move(res), std::move(valid_res), false};
                 },
                 /*enable_cache_write=*/true,
                 flight_eligible ? &flight_options : nullptr);
@@ -2789,8 +2801,9 @@ class SegmentExpr : public Expr {
             current_index_chunk_pos_ = data_pos + batch_rows;
         } else if (execute_all_at_once_ &&
                    int64_t(cached_index_chunk_res_->size()) == active_count_ &&
-                   int64_t(cached_index_chunk_valid_res_->size()) ==
-                       active_count_) {
+                   (!cached_index_chunk_valid_res_ ||
+                    int64_t(cached_index_chunk_valid_res_->size()) ==
+                        active_count_)) {
             // Fast path: the cached bitmap lines up exactly with the rows
             // this query emits, so move it out with no copy. The size guard
             // keeps this branch under the same invariant as the slicing
@@ -2835,6 +2848,12 @@ class SegmentExpr : public Expr {
                 cached_index_chunk_res_->size(),
                 data_pos,
                 data_pos + size);
+            result.append(*cached_index_chunk_res_, data_pos, size);
+            current_index_chunk_pos_ = data_pos + size;
+            if (!cached_index_chunk_valid_res_) {
+                return std::make_shared<ColumnVector>(
+                    std::move(result), ColumnVector::AllValidTag{});
+            }
             AssertInfo(int64_t(cached_index_chunk_valid_res_->size()) >=
                            data_pos + size,
                        "index valid bitmap covers {} rows, batch needs "
@@ -2843,10 +2862,7 @@ class SegmentExpr : public Expr {
                        data_pos,
                        data_pos + size);
 
-            result.append(*cached_index_chunk_res_, data_pos, size);
             valid_result.append(*cached_index_chunk_valid_res_, data_pos, size);
-
-            current_index_chunk_pos_ = data_pos + size;
         }
 
         return std::make_shared<ColumnVector>(std::move(result),
@@ -3541,6 +3557,7 @@ class SegmentExpr : public Expr {
     bool is_pk_field_{false};
     bool is_native_list_array_{false};
     bool is_nested_array_field_{false};
+    bool is_field_nullable_{true};
     bool is_element_nullable_{false};
     DataType pk_type_;
     int64_t batch_size_;

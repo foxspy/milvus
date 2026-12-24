@@ -10,6 +10,8 @@ package segcore
 import "C"
 
 import (
+	"unsafe"
+
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 )
 
@@ -20,6 +22,35 @@ type SearchResult struct {
 func (r *SearchResult) Release() {
 	C.DeleteSearchResult(r.cSearchResult)
 	r.cSearchResult = nil
+}
+
+// ReleaseSearchResults frees multiple SearchResult handles in a single CGO call.
+func ReleaseSearchResults(results []*SearchResult) {
+	if len(results) == 0 {
+		return
+	}
+	if len(results) == 1 {
+		if results[0] != nil {
+			results[0].Release()
+		}
+		return
+	}
+	var stackBuf [8]C.CSearchResult
+	var cPtrs []C.CSearchResult
+	if len(results) <= len(stackBuf) {
+		cPtrs = stackBuf[:0]
+	} else {
+		cPtrs = make([]C.CSearchResult, 0, len(results))
+	}
+	for _, r := range results {
+		if r != nil && r.cSearchResult != nil {
+			cPtrs = append(cPtrs, r.cSearchResult)
+			r.cSearchResult = nil
+		}
+	}
+	if len(cPtrs) > 0 {
+		C.DeleteSearchResults((*C.CSearchResult)(unsafe.Pointer(&cPtrs[0])), C.int64_t(len(cPtrs)))
+	}
 }
 
 // SearchResultMetadata is the post-search information attached to a

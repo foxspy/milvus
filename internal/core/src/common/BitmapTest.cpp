@@ -232,3 +232,52 @@ TEST(Bitmap, AdaptiveSparsePreSortedFastPath) {
         EXPECT_EQ(actual, expected);
     }
 }
+
+TEST(Bitmap, AdaptiveSparseSetRangePreservesSparseAndPromotesOnCap) {
+    using namespace milvus;
+    constexpr size_t kUniverse = 500000;
+    constexpr size_t kCap = 1000;
+
+    // Ascending disjoint ranges within cap stay sparse and enumerable after flip.
+    {
+        bitset::ScopedSparseBitsetPolicy scope(kUniverse, kCap, 7);
+        TargetBitmap bm(kUniverse);
+        ASSERT_TRUE(bm.is_sparse());
+        bm.set(100, 50, true);
+        bm.set(5000, 120, true);
+        bm.set(200000, 30, true);
+        ASSERT_TRUE(bm.is_sparse());
+        EXPECT_EQ(bm.count(), 200u);
+
+        bm.flip();
+        ASSERT_TRUE(bm.is_enumerable_filtered());
+        std::vector<int32_t> got;
+        size_t cursor = 0;
+        int32_t buf[64];
+        while (size_t n = bm.ReadUnsetBatch(cursor, buf, 64)) {
+            got.insert(got.end(), buf, buf + n);
+        }
+        ASSERT_EQ(got.size(), 200u);
+        EXPECT_EQ(got.front(), 100);
+        EXPECT_EQ(got[49], 149);
+        EXPECT_EQ(got[50], 5000);
+        EXPECT_EQ(got.back(), 200029);
+    }
+
+    // Range exceeding cap promotes cleanly to dense with identical bit semantics.
+    {
+        bitset::ScopedSparseBitsetPolicy scope(kUniverse, kCap, 8);
+        TargetBitmap bm(kUniverse);
+        bm.set(10, 400, true);
+        ASSERT_TRUE(bm.is_sparse());
+        bm.set(1000, 700, true);
+        EXPECT_FALSE(bm.is_sparse());
+        EXPECT_EQ(bm.count(), 1100u);
+        EXPECT_TRUE(bm[10]);
+        EXPECT_TRUE(bm[409]);
+        EXPECT_FALSE(bm[410]);
+        EXPECT_TRUE(bm[1000]);
+        EXPECT_TRUE(bm[1699]);
+        EXPECT_FALSE(bm[1700]);
+    }
+}

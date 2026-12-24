@@ -767,7 +767,9 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 			}
 			allFieldIDs := typeutil.NewSet(t.OutputFieldsId...)
 			allFieldIDs.Insert(rerankInputFieldIDs...)
-			allFieldIDs.Insert(primaryFieldSchema.FieldID)
+			if allFieldIDs.Len() > 0 {
+				allFieldIDs.Insert(primaryFieldSchema.FieldID)
+			}
 			plan.OutputFieldIds = allFieldIDs.Collect()
 			plan.DynamicFields = t.userDynamicFields
 		}
@@ -1106,7 +1108,9 @@ func (t *SearchTask) initSearchRequest(ctx context.Context) error {
 		}
 		allFieldIDs := typeutil.NewSet[int64](t.OutputFieldsId...)
 		allFieldIDs.Insert(rerankInputFieldIDs...)
-		allFieldIDs.Insert(primaryFieldSchema.FieldID)
+		if allFieldIDs.Len() > 0 {
+			allFieldIDs.Insert(primaryFieldSchema.FieldID)
+		}
 		plan.OutputFieldIds = allFieldIDs.Collect()
 		plan.DynamicFields = t.userDynamicFields
 		// Merge highlight dynamic fields into plan.DynamicFields

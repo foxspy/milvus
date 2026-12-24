@@ -770,6 +770,20 @@ func (s *LocalSegment) syncFieldIndexes(indexInfos []*querypb.FieldIndexInfo) {
 	})
 }
 
+// PinForSearch pins the underlying CSegment for batch search execution.
+// Caller must invoke UnpinForSearch after the C++ batch search completes.
+func (s *LocalSegment) PinForSearch() (segcore.CSegment, error) {
+	if !s.ptrLock.PinIf(state.IsNotReleased) {
+		return nil, merr.WrapErrSegmentNotLoaded(s.ID(), "segment released")
+	}
+	return s.csegment, nil
+}
+
+// UnpinForSearch releases the pin acquired by PinForSearch.
+func (s *LocalSegment) UnpinForSearch() {
+	s.ptrLock.Unpin()
+}
+
 // Search executes a search on the segment.
 // If searchReq.FilterOnly() is true, only executes the filter and returns valid_count (Stage 1 of two-stage search).
 func (s *LocalSegment) Search(ctx context.Context, searchReq *segcore.SearchRequest) (*segcore.SearchResult, error) {

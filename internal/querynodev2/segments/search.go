@@ -123,6 +123,9 @@ func searchSegmentsAttempt(ctx context.Context, mgr *Manager, segments []Segment
 	if len(segments) == 1 {
 		// Single segment fast path: skip errgroup/goroutine overhead
 		err = executeSegment(ctx, segments[0], 0)
+	} else if batchResults, handled, batchErr := tryBatchSearchLocalSegments(ctx, segments, searchReq, nodeIDStr, searchLabel); handled {
+		searchResults = batchResults
+		err = batchErr
 	} else {
 		errGroup, groupCtx := errgroup.WithContext(ctx)
 		for i, segment := range segments {
@@ -144,6 +147,66 @@ func searchSegmentsAttempt(ctx context.Context, mgr *Manager, segments []Segment
 	}
 
 	return searchResults, nil
+}
+
+func tryBatchSearchLocalSegments(
+	ctx context.Context,
+	segs []Segment,
+	searchReq *SearchRequest,
+	nodeIDStr string,
+	searchLabel string,
+) ([]*SearchResult, bool, error) {
+	if ctx.Err() != nil {
+		return nil, true, ctx.Err()
+	}
+	localSegs := make([]*LocalSegment, len(segs))
+	for i, seg := range segs {
+		ls, ok := seg.(*LocalSegment)
+		if !ok {
+			return nil, false, nil
+		}
+		localSegs[i] = ls
+	}
+
+	cSegs := make([]segcoreutil.CSegment, 0, len(localSegs))
+	pinned := 0
+	defer func() {
+		for i := 0; i < pinned; i++ {
+			localSegs[i].UnpinForSearch()
+		}
+	}()
+	for _, ls := range localSegs {
+		cSeg, err := ls.PinForSearch()
+		if err != nil {
+			return nil, true, err
+		}
+		cSegs = append(cSegs, cSeg)
+		pinned++
+	}
+
+	accessRecords := make([]metricsutil.SearchSegmentAccessRecord, len(localSegs))
+	for i, seg := range segs {
+		accessRecords[i] = metricsutil.NewSearchSegmentAccessRecord(getSegmentMetricLabel(seg))
+	}
+
+	tr := timerecord.NewTimeRecorder("batchSearchOnSegments")
+	results, err := segcoreutil.SearchSegments(ctx, cSegs, searchReq)
+	elapsed := float64(tr.ElapseSpan().Microseconds()) / 1000.0
+
+	for i := range accessRecords {
+		accessRecords[i].Finish(err)
+	}
+	if err != nil {
+		return nil, true, err
+	}
+
+	nq := float64(searchReq.GetNumOfQuery())
+	for range localSegs {
+		metrics.QueryNodeSQSegmentLatencyInCore.WithLabelValues(nodeIDStr, metrics.SearchLabel).Observe(elapsed)
+		metrics.QueryNodeSQSegmentLatency.WithLabelValues(nodeIDStr, metrics.SearchLabel, searchLabel).Observe(elapsed)
+		metrics.QueryNodeSegmentSearchLatencyPerVector.WithLabelValues(nodeIDStr, metrics.SearchLabel, searchLabel).Observe(elapsed / nq)
+	}
+	return results, true, nil
 }
 
 // search will search on the historical segments the target segments in historical.

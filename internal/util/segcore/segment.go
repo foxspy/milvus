@@ -180,6 +180,80 @@ func (s *cSegmentImpl) Search(ctx context.Context, searchReq *SearchRequest) (*S
 	return &SearchResult{cSearchResult: (C.CSearchResult)(result)}, nil
 }
 
+// SearchSegments executes search across multiple segments in a single CGO async batch,
+// avoiding N Go goroutines, N CFuture allocations, and N activeFutureManager wakeups.
+func SearchSegments(ctx context.Context, cSegments []CSegment, searchReq *SearchRequest) ([]*SearchResult, error) {
+	if len(cSegments) == 0 {
+		return nil, nil
+	}
+	if len(cSegments) == 1 {
+		res, err := cSegments[0].Search(ctx, searchReq)
+		if err != nil {
+			return nil, err
+		}
+		return []*SearchResult{res}, nil
+	}
+
+	traceCtx := ParseCTraceContext(ctx)
+	defer runtime.KeepAlive(traceCtx)
+	defer runtime.KeepAlive(searchReq)
+	defer runtime.KeepAlive(cSegments)
+
+	physicalTimeUs := int64(searchReq.entityTTLPhysicalTime)
+	if physicalTimeUs == 0 {
+		physicalTimeMs, _ := tsoutil.ParseHybridTs(searchReq.mvccTimestamp)
+		physicalTimeUs = physicalTimeMs * 1000
+	}
+
+	var stackPtrs [8]C.CSegmentInterface
+	var rawPtrs []C.CSegmentInterface
+	if len(cSegments) <= len(stackPtrs) {
+		rawPtrs = stackPtrs[:len(cSegments)]
+	} else {
+		rawPtrs = make([]C.CSegmentInterface, len(cSegments))
+	}
+	for i, seg := range cSegments {
+		rawPtrs[i] = C.CSegmentInterface(seg.RawPointer())
+	}
+
+	future := cgo.Async(ctx,
+		func() cgo.CFuturePtr {
+			ptr := (cgo.CFuturePtr)(C.AsyncSearchSegments(
+				traceCtx.ctx,
+				(*C.CSegmentInterface)(unsafe.Pointer(&rawPtrs[0])),
+				C.int64_t(len(rawPtrs)),
+				searchReq.plan.cSearchPlan,
+				searchReq.cPlaceholderGroup,
+				C.uint64_t(searchReq.mvccTimestamp),
+				C.int32_t(searchReq.consistencyLevel),
+				C.uint64_t(searchReq.collectionTTL),
+				C.uint64_t(physicalTimeUs),
+				C.bool(searchReq.filterOnly),
+				C.bool(searchReq.enableExprCache),
+			))
+			runtime.KeepAlive(rawPtrs)
+			return ptr
+		},
+		cgo.WithName("search_batch"),
+	)
+	defer future.Release()
+
+	rawBatch, err := future.BlockAndLeakyGet()
+	if err != nil {
+		return nil, err
+	}
+	batch := (*C.CSearchResultBatch)(rawBatch)
+	defer C.FreeSearchResultBatch(batch)
+
+	count := int(batch.count)
+	cResults := unsafe.Slice(batch.results, count)
+	out := make([]*SearchResult, count)
+	for i := 0; i < count; i++ {
+		out[i] = &SearchResult{cSearchResult: cResults[i]}
+	}
+	return out, nil
+}
+
 // Retrieve retrieves entities from the segment.
 func (s *cSegmentImpl) Retrieve(ctx context.Context, plan *RetrievePlan) (*RetrieveResult, error) {
 	traceCtx := ParseCTraceContext(ctx)

@@ -118,6 +118,11 @@ class ScalarIndexSort : public ScalarIndex<T> {
     TargetBitmap
     IsNotNull() override;
 
+    bool
+    HasNull() const override {
+        return has_null_;
+    }
+
     const TargetBitmap
     Range(const T& value, OpType op) override;
 
@@ -165,6 +170,9 @@ class ScalarIndexSort : public ScalarIndex<T> {
             // memory mode: add data vector
             total += data_.capacity() * sizeof(IndexStructure<T>);
         }
+
+        // block_values_ guide array
+        total += block_values_.capacity() * sizeof(GuideValueType);
 
         this->cached_byte_size_ = total;
     }
@@ -248,11 +256,22 @@ class ScalarIndexSort : public ScalarIndex<T> {
         }
     }
 
+    void
+    FinalizeIndexMetadata();
+
+    static constexpr size_t kGuideBlockShift = 6;
+    static constexpr size_t kGuideBlockSize = size_t{1} << kGuideBlockShift;
+    using GuideValueType =
+        std::conditional_t<std::is_same_v<T, bool>, uint8_t, T>;
+
     int64_t field_id_ = 0;
 
     bool is_nested_index_ = false;
     bool is_array_field_ = false;
     bool is_built_ = false;
+    bool has_null_ = true;
+    bool is_value_partitioned_identity_ = false;
+    std::vector<GuideValueType> block_values_;
     Config config_;
     // idx_to_offsets: maps row_id → sorted offset.
     // Build/memory-load paths use the vector; mmap-load points into mmap_meta_data_.

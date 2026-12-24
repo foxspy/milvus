@@ -134,6 +134,14 @@ class ScalarIndex : public IndexBase {
     virtual TargetBitmap
     IsNotNull() = 0;
 
+    // Returns false when the indexed domain is guaranteed to contain zero NULL
+    // rows, allowing expression evaluation to skip allocating/cloning a full
+    // all-ones validity bitmap on every query. Conservative default is true.
+    virtual bool
+    HasNull() const {
+        return true;
+    }
+
     // Some indexes persist absolute null offsets independently of Count().
     // They may override this to project validity into a caller-owned row
     // space. The default keeps the capability explicit instead of guessing

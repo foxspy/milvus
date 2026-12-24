@@ -149,6 +149,19 @@ ClearSegmentData(CSegmentInterface c_segment);
 void
 DeleteSearchResult(CSearchResult search_result);
 
+void
+DeleteSearchResults(CSearchResult* search_results, int64_t num_results);
+
+typedef struct CSearchResultBatch {
+    CSearchResult* results;
+    int64_t count;
+} CSearchResultBatch;
+
+// Releases only the CSearchResultBatch container shell and results pointer
+// array after the caller takes ownership of each CSearchResult element.
+void
+FreeSearchResultBatch(CSearchResultBatch* batch);
+
 /**
  * @brief Get the valid_count from a search result (used for two-stage search)
  * @param search_result: The search result to extract valid_count from
@@ -182,6 +195,19 @@ AsyncSearch(CTraceContext c_trace,
             uint64_t entity_ttl_physical_time_us,
             bool filter_only,
             bool enable_expr_cache);
+
+CFuture*  // Future<CSearchResultBatch>
+AsyncSearchSegments(CTraceContext c_trace,
+                    const CSegmentInterface* c_segments,
+                    int64_t num_segments,
+                    CSearchPlan c_plan,
+                    CPlaceholderGroup c_placeholder_group,
+                    uint64_t timestamp,
+                    int32_t consistency_level,
+                    uint64_t collection_ttl,
+                    uint64_t entity_ttl_physical_time_us,
+                    bool filter_only,
+                    bool enable_expr_cache);
 
 void
 DeleteRetrieveResult(CRetrieveResult* retrieve_result);

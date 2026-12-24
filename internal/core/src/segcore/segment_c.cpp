@@ -357,6 +357,26 @@ DeleteSearchResult(CSearchResult search_result) {
     delete res;
 }
 
+void
+DeleteSearchResults(CSearchResult* search_results, int64_t num_results) {
+    SCOPE_CGO_CALL_METRIC();
+
+    if (search_results == nullptr || num_results <= 0) {
+        return;
+    }
+    for (int64_t i = 0; i < num_results; ++i) {
+        delete static_cast<milvus::SearchResult*>(search_results[i]);
+    }
+}
+
+void
+FreeSearchResultBatch(CSearchResultBatch* batch) {
+    if (batch != nullptr) {
+        delete[] batch->results;
+        delete batch;
+    }
+}
+
 int64_t
 GetSearchResultValidCount(CSearchResult search_result) {
     auto res = static_cast<milvus::SearchResult*>(search_result);
@@ -438,6 +458,80 @@ ValidateSegmentSchemaCompatibility(milvus::segcore::SegmentInterface* segment,
     sealed->ValidateSchemaCompatibility(plan_schema);
 }
 
+std::unique_ptr<milvus::SearchResult>
+ExecuteSingleSegmentSearch(CTraceContext c_trace,
+                           milvus::segcore::SegmentInterface* segment,
+                           milvus::query::Plan* plan,
+                           const milvus::query::PlaceholderGroup* phg_ptr,
+                           uint64_t timestamp,
+                           int32_t consistency_level,
+                           uint64_t collection_ttl,
+                           uint64_t entity_ttl_physical_time_us,
+                           bool filter_only,
+                           bool enable_expr_cache,
+                           folly::CancellationToken cancel_token) {
+    milvus::tracer::TraceContext local_trace_ctx{
+        c_trace.traceID, c_trace.spanID, c_trace.traceFlags};
+    auto span = milvus::tracer::StartSpan("SegCoreSearch", &local_trace_ctx);
+    milvus::tracer::SetRootSpan(span);
+    auto close_span = folly::makeGuard([&]() {
+        span->End();
+        milvus::tracer::CloseRootSpan();
+    });
+    AssertInfo(phg_ptr != nullptr && !phg_ptr->empty(),
+               "search requires non-empty placeholder group");
+    const int64_t num_queries = milvus::query::GetNumOfQueries(phg_ptr);
+    auto target_vector_field_id = plan->plan_node_->search_info_.field_id_;
+
+    milvus::OpContext op_ctx(cancel_token);
+    op_ctx.runtime_load_priority = milvus::proto::common::LoadPriority::HIGH;
+    segment->LazyCheckSchema(plan->schema_, &op_ctx);
+    auto read_lease = AcquireSegmentReadLease(segment, cancel_token);
+    ValidateSegmentSchemaCompatibility(segment, plan->schema_);
+    auto internal_segment =
+        static_cast<milvus::segcore::SegmentInternalInterface*>(segment);
+    std::vector<milvus::FieldId> skipped_manifest_fields;
+    if (filter_only) {
+        skipped_manifest_fields.push_back(target_vector_field_id);
+        for (auto field_id : plan->target_entries_) {
+            skipped_manifest_fields.push_back(field_id);
+        }
+    }
+    CheckExternalFieldsInLoadedManifest(plan->schema_,
+                                        internal_segment,
+                                        plan->access_entries_,
+                                        skipped_manifest_fields);
+    std::unique_ptr<milvus::SearchResult> search_result;
+    if (!filter_only &&
+        !internal_segment->FieldAccessible(target_vector_field_id)) {
+        search_result = std::make_unique<milvus::SearchResult>();
+        search_result->total_nq_ = num_queries;
+        search_result->unity_topK_ = 0;
+        search_result->total_data_cnt_ = 0;
+        search_result->segment_ = internal_segment;
+    } else {
+        search_result = segment->Search(plan,
+                                        phg_ptr,
+                                        timestamp,
+                                        cancel_token,
+                                        consistency_level,
+                                        collection_ttl,
+                                        entity_ttl_physical_time_us,
+                                        filter_only,
+                                        enable_expr_cache,
+                                        span);
+    }
+    search_result->read_lease_ = std::move(read_lease);
+    if (!filter_only &&
+        !milvus::PositivelyRelated(
+            plan->plan_node_->search_info_.metric_type_)) {
+        for (auto& dis : search_result->distances_) {
+            dis *= -1;
+        }
+    }
+    return search_result;
+}
+
 //////////////////////////////    public C API wrappers    //////////////////////////////
 
 CFuture*  // Future<milvus::SearchResult*>
@@ -455,6 +549,10 @@ AsyncSearch(CTraceContext c_trace,
     auto plan = static_cast<milvus::query::Plan*>(c_plan);
     auto phg_ptr = reinterpret_cast<const milvus::query::PlaceholderGroup*>(
         c_placeholder_group);
+    auto& trace_ctx = plan->plan_node_->search_info_.trace_ctx_;
+    trace_ctx.traceID = c_trace.traceID;
+    trace_ctx.spanID = c_trace.spanID;
+    trace_ctx.traceFlags = c_trace.traceFlags;
     auto future = milvus::futures::Future<milvus::SearchResult>::async(
         milvus::futures::getSearchCPUExecutor(),
         milvus::futures::ExecutePriority::HIGH,
@@ -468,72 +566,92 @@ AsyncSearch(CTraceContext c_trace,
          entity_ttl_physical_time_us,
          filter_only,
          enable_expr_cache](folly::CancellationToken cancel_token) {
-            // save trace context into search_info
-            auto& trace_ctx = plan->plan_node_->search_info_.trace_ctx_;
-            trace_ctx.traceID = c_trace.traceID;
-            trace_ctx.spanID = c_trace.spanID;
-            trace_ctx.traceFlags = c_trace.traceFlags;
+            return ExecuteSingleSegmentSearch(c_trace,
+                                              segment,
+                                              plan,
+                                              phg_ptr,
+                                              timestamp,
+                                              consistency_level,
+                                              collection_ttl,
+                                              entity_ttl_physical_time_us,
+                                              filter_only,
+                                              enable_expr_cache,
+                                              cancel_token)
+                .release();
+        });
 
-            auto span = milvus::tracer::StartSpan("SegCoreSearch", &trace_ctx);
-            milvus::tracer::SetRootSpan(span);
-            AssertInfo(phg_ptr != nullptr && !phg_ptr->empty(),
-                       "search requires non-empty placeholder group");
-            const int64_t num_queries = milvus::query::GetNumOfQueries(phg_ptr);
-            auto target_vector_field_id =
-                plan->plan_node_->search_info_.field_id_;
+    return static_cast<CFuture*>(static_cast<void*>(
+        static_cast<milvus::futures::IFuture*>(future.release())));
+}
 
-            milvus::OpContext op_ctx(cancel_token);
-            op_ctx.runtime_load_priority =
-                milvus::proto::common::LoadPriority::HIGH;
-            segment->LazyCheckSchema(plan->schema_, &op_ctx);
-            auto read_lease = AcquireSegmentReadLease(segment, cancel_token);
-            ValidateSegmentSchemaCompatibility(segment, plan->schema_);
-            auto internal_segment =
-                static_cast<milvus::segcore::SegmentInternalInterface*>(
-                    segment);
-            std::vector<milvus::FieldId> skipped_manifest_fields;
-            if (filter_only) {
-                skipped_manifest_fields.push_back(target_vector_field_id);
-                for (auto field_id : plan->target_entries_) {
-                    skipped_manifest_fields.push_back(field_id);
-                }
-            }
-            CheckExternalFieldsInLoadedManifest(plan->schema_,
-                                                internal_segment,
-                                                plan->access_entries_,
-                                                skipped_manifest_fields);
-            std::unique_ptr<milvus::SearchResult> search_result;
-            if (!filter_only &&
-                !internal_segment->FieldAccessible(target_vector_field_id)) {
-                search_result = std::make_unique<milvus::SearchResult>();
-                search_result->total_nq_ = num_queries;
-                search_result->unity_topK_ = 0;
-                search_result->total_data_cnt_ = 0;
-                search_result->segment_ = internal_segment;
-            } else {
-                search_result = segment->Search(plan,
-                                                phg_ptr,
-                                                timestamp,
-                                                cancel_token,
-                                                consistency_level,
-                                                collection_ttl,
-                                                entity_ttl_physical_time_us,
-                                                filter_only,
-                                                enable_expr_cache,
-                                                span);
-            }
-            search_result->read_lease_ = std::move(read_lease);
-            if (!filter_only &&
-                !milvus::PositivelyRelated(
-                    plan->plan_node_->search_info_.metric_type_)) {
-                for (auto& dis : search_result->distances_) {
-                    dis *= -1;
-                }
-            }
-            span->End();
-            milvus::tracer::CloseRootSpan();
+CFuture*  // Future<CSearchResultBatch>
+AsyncSearchSegments(CTraceContext c_trace,
+                    const CSegmentInterface* c_segments,
+                    int64_t num_segments,
+                    CSearchPlan c_plan,
+                    CPlaceholderGroup c_placeholder_group,
+                    uint64_t timestamp,
+                    int32_t consistency_level,
+                    uint64_t collection_ttl,
+                    uint64_t entity_ttl_physical_time_us,
+                    bool filter_only,
+                    bool enable_expr_cache) {
+    AssertInfo(c_segments != nullptr && num_segments > 0,
+               "AsyncSearchSegments requires non-empty segments");
+    const size_t n = static_cast<size_t>(num_segments);
+    auto segments =
+        std::make_shared<std::vector<milvus::segcore::SegmentInterface*>>(n);
+    for (size_t i = 0; i < n; ++i) {
+        (*segments)[i] =
+            static_cast<milvus::segcore::SegmentInterface*>(c_segments[i]);
+    }
+    auto results =
+        std::make_shared<std::vector<std::unique_ptr<milvus::SearchResult>>>(n);
+    auto plan = static_cast<milvus::query::Plan*>(c_plan);
+    auto phg_ptr = reinterpret_cast<const milvus::query::PlaceholderGroup*>(
+        c_placeholder_group);
+    auto& trace_ctx = plan->plan_node_->search_info_.trace_ctx_;
+    trace_ctx.traceID = c_trace.traceID;
+    trace_ctx.spanID = c_trace.spanID;
+    trace_ctx.traceFlags = c_trace.traceFlags;
 
-            return search_result.release();
+    auto future = milvus::futures::Future<CSearchResultBatch>::asyncBatch(
+        milvus::futures::getSearchCPUExecutor(),
+        milvus::futures::ExecutePriority::HIGH,
+        n,
+        [c_trace,
+         segments,
+         results,
+         plan,
+         phg_ptr,
+         timestamp,
+         consistency_level,
+         collection_ttl,
+         entity_ttl_physical_time_us,
+         filter_only,
+         enable_expr_cache](size_t idx, folly::CancellationToken cancel_token) {
+            (*results)[idx] =
+                ExecuteSingleSegmentSearch(c_trace,
+                                           (*segments)[idx],
+                                           plan,
+                                           phg_ptr,
+                                           timestamp,
+                                           consistency_level,
+                                           collection_ttl,
+                                           entity_ttl_physical_time_us,
+                                           filter_only,
+                                           enable_expr_cache,
+                                           cancel_token);
+        },
+        [results, n]() -> CSearchResultBatch* {
+            auto batch = std::make_unique<CSearchResultBatch>();
+            auto arr = std::make_unique<CSearchResult[]>(n);
+            for (size_t i = 0; i < n; ++i) {
+                arr[i] = (*results)[i].release();
+            }
+            batch->results = arr.release();
+            batch->count = static_cast<int64_t>(n);
+            return batch.release();
         });
 
     return static_cast<CFuture*>(static_cast<void*>(
