@@ -233,129 +233,15 @@ RadixSort8AndDedup(std::vector<int32_t>& vec) {
     }
 }
 
-// 12-bit LSD Radix Sort (4,096 buckets): completes up to 2^24 rows in 2 passes
-// (with an adaptive 3rd 7-bit pass for segments >= 2^24 rows).
-inline void
-RadixSort12AndDedup(std::vector<int32_t>& vec) {
-    const size_t n = vec.size();
-    uint32_t count0[4096] = {0};
-    uint32_t count1[4096] = {0};
-    const int32_t* __restrict in = vec.data();
-    const uint32_t first_u = static_cast<uint32_t>(in[0]);
-    uint32_t or_all = 0;
-    uint32_t diff_or = 0;
-
-    for (size_t i = 0; i < n; ++i) {
-        const uint32_t u = static_cast<uint32_t>(in[i]);
-        or_all |= u;
-        diff_or |= (u ^ first_u);
-        ++count0[u & 0xFFFu];
-        ++count1[(u >> 12) & 0xFFFu];
-    }
-
-    if ((or_all & 0x80000000u) != 0) [[unlikely]] {
-        std::sort(vec.begin(), vec.end());
-        DeduplicateSortedInPlace(vec);
-        return;
-    }
-    if (diff_or == 0) [[unlikely]] {
-        vec.resize(1);
-        return;
-    }
-
-    const bool need_pass0 = (diff_or & 0xFFFu) != 0;
-    const bool need_pass1 = ((diff_or >> 12) & 0xFFFu) != 0;
-    const bool need_pass2 = (diff_or >> 24) != 0;
-
-    if (need_pass0 && need_pass1) {
-        uint32_t sum0 = 0;
-        uint32_t sum1 = 0;
-        for (size_t b = 0; b < 4096; ++b) {
-            const uint32_t c0 = count0[b];
-            const uint32_t c1 = count1[b];
-            count0[b] = sum0;
-            count1[b] = sum1;
-            sum0 += c0;
-            sum1 += c1;
-        }
-    } else if (need_pass0) {
-        uint32_t sum0 = 0;
-        for (size_t b = 0; b < 4096; ++b) {
-            const uint32_t c0 = count0[b];
-            count0[b] = sum0;
-            sum0 += c0;
-        }
-    } else if (need_pass1) {
-        uint32_t sum1 = 0;
-        for (size_t b = 0; b < 4096; ++b) {
-            const uint32_t c1 = count1[b];
-            count1[b] = sum1;
-            sum1 += c1;
-        }
-    }
-
-    std::unique_ptr<int32_t[]> transient_scratch;
-    int32_t* cur_src = vec.data();
-    int32_t* cur_dst = GetSparseRadixScratch(n, transient_scratch);
-
-    if (need_pass0) {
-        int32_t* __restrict s = cur_src;
-        int32_t* __restrict d = cur_dst;
-        for (size_t i = 0; i < n; ++i) {
-            const int32_t v = s[i];
-            d[count0[static_cast<uint32_t>(v) & 0xFFFu]++] = v;
-        }
-        std::swap(cur_src, cur_dst);
-    }
-    if (need_pass1) {
-        int32_t* __restrict s = cur_src;
-        int32_t* __restrict d = cur_dst;
-        for (size_t i = 0; i < n; ++i) {
-            const int32_t v = s[i];
-            d[count1[(static_cast<uint32_t>(v) >> 12) & 0xFFFu]++] = v;
-        }
-        std::swap(cur_src, cur_dst);
-    }
-    if (need_pass2) [[unlikely]] {
-        uint32_t count2[128] = {0};
-        int32_t* __restrict s = cur_src;
-        int32_t* __restrict d = cur_dst;
-        for (size_t i = 0; i < n; ++i) {
-            ++count2[static_cast<uint32_t>(s[i]) >> 24];
-        }
-        uint32_t sum2 = 0;
-        for (size_t b = 0; b < 128; ++b) {
-            const uint32_t c2 = count2[b];
-            count2[b] = sum2;
-            sum2 += c2;
-        }
-        for (size_t i = 0; i < n; ++i) {
-            const int32_t v = s[i];
-            d[count2[static_cast<uint32_t>(v) >> 24]++] = v;
-        }
-        std::swap(cur_src, cur_dst);
-    }
-
-    if (cur_src == vec.data()) {
-        DeduplicateSortedInPlace(vec);
-    } else {
-        CopyAndDeduplicateSorted(cur_src, n, vec);
-    }
-}
-
 inline void
 NormalizeSparseExceptions(std::vector<int32_t>& exceptions) {
     const size_t n = exceptions.size();
     if (n <= 1) {
         return;
     }
-    if (n <= 128) {
+    if (n <= 256) {
         std::sort(exceptions.begin(), exceptions.end());
         DeduplicateSortedInPlace(exceptions);
-        return;
-    }
-    if (n >= 2048 && n <= 24576) {
-        RadixSort12AndDedup(exceptions);
         return;
     }
     RadixSort8AndDedup(exceptions);
@@ -2545,38 +2431,27 @@ class Bitset
                     static_cast<int32_t>(bit_idx_start + size));
                 sparse_->exceptions.erase(begin_it, end_it);
                 return;
-            }
-            if (size <= sparse_->exception_cap &&
-                sparse_->exceptions.size() + size <= sparse_->exception_cap) {
-                if (!sparse_->exceptions.empty() &&
-                    static_cast<int32_t>(bit_idx_start) <=
-                        sparse_->exceptions.back() &&
-                    sparse_->sorted_unique.load(std::memory_order_relaxed)) {
+            } else if (size <=
+                       sparse_->exception_cap - sparse_->exceptions.size()) {
+                const int32_t first_id = static_cast<int32_t>(bit_idx_start);
+                const bool keep_sorted =
+                    sparse_->exceptions.empty() ||
+                    (sparse_->sorted_unique.load(std::memory_order_relaxed) &&
+                     first_id > sparse_->exceptions.back());
+                const size_t old_n = sparse_->exceptions.size();
+                sparse_->exceptions.resize(old_n + size);
+                int32_t* dst = sparse_->exceptions.data() + old_n;
+                for (size_t k = 0; k < size; ++k) {
+                    dst[k] = first_id + static_cast<int32_t>(k);
+                }
+                if (!keep_sorted) {
                     sparse_->sorted_unique.store(false,
                                                  std::memory_order_relaxed);
                 }
-                sparse_->exceptions.reserve(sparse_->exceptions.size() + size);
-                for (size_t i = 0; i < size; ++i) {
-                    sparse_->exceptions.push_back(
-                        static_cast<int32_t>(bit_idx_start + i));
-                }
                 return;
+            } else {
+                EnsureDense("threshold_exceeded");
             }
-            if (size <= sparse_->exception_cap) {
-                sparse_->Normalize();
-                bool fits = true;
-                for (size_t i = 0; i < size; ++i) {
-                    if (!TryInsertSparseException(
-                            static_cast<int32_t>(bit_idx_start + i))) {
-                        fits = false;
-                        break;
-                    }
-                }
-                if (fits) {
-                    return;
-                }
-            }
-            EnsureDense("threshold_exceeded");
         }
         auto* raw = reinterpret_cast<data_type*>(Data.data());
         policy_type::op_fill(raw, bit_idx_start, size, value);
@@ -2677,11 +2552,22 @@ class Bitset
                 return;
             }
             // default_bit == false (e.g. BitmapIndex BITSET mode `res |= term`):
-            // collect set bits from `other` in [0, size) up to exception_cap.
-            if (AppendSetBitsFromOther(other, 0, size, 0)) {
-                return;
+            // If `other` is already Dense and its set-bit count in [0, size)
+            // alone exceeds `exception_cap`, promote directly to Dense and use
+            // SIMD bitwise OR instead of unpacking bits via countr_zero.
+            bool other_is_dense = true;
+            if constexpr (requires(const I& x) { x.is_sparse(); }) {
+                other_is_dense = !other.as_derived().is_sparse();
             }
-            EnsureDense("threshold_exceeded");
+            if (other_is_dense &&
+                policy_type::op_count(other.data(), other.offset(), size) >
+                    sparse_->exception_cap) {
+                EnsureDense("threshold_exceeded");
+            } else if (AppendSetBitsFromOther(other, 0, size, 0)) {
+                return;
+            } else {
+                EnsureDense("threshold_exceeded");
+            }
         }
         other.as_derived().prepare_dense_for_fallback(
             "interface_fallback:inplace_or");
