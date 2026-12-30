@@ -129,6 +129,9 @@ func (s *shardViewQueryClient) prepareSearchOptimization(ctx context.Context, re
 // Older planners can label element filters as ordinary row filters. Leave
 // malformed plans to OptimizeSearchParams for validation before dispatch.
 func supportsFilterOnly(serializedPlan []byte) bool {
+	if supported, ok := optimizers.ScanVectorAnnsSupportsFilterOnly(serializedPlan); ok {
+		return supported
+	}
 	var plan planpb.PlanNode
 	return proto.Unmarshal(serializedPlan, &plan) == nil && plan.GetVectorAnns().GetPredicates().GetElementFilterExpr() == nil
 }

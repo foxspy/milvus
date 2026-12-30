@@ -21,6 +21,11 @@ import (
 	"go.opentelemetry.io/otel"
 )
 
+func shouldTraceMethod(fullMethod string) bool {
+	return fullMethod != `/milvus.proto.rootcoord.RootCoord/UpdateChannelTimeTick` &&
+		fullMethod != `/milvus.proto.rootcoord.RootCoord/AllocTimestamp`
+}
+
 var filterFunc = func(info *otelgrpc.InterceptorInfo) bool {
 	var fullMethod string
 	if info.UnaryServerInfo != nil {
@@ -28,11 +33,7 @@ var filterFunc = func(info *otelgrpc.InterceptorInfo) bool {
 	} else if info.StreamServerInfo != nil {
 		fullMethod = info.StreamServerInfo.FullMethod
 	}
-	if fullMethod == `/milvus.proto.rootcoord.RootCoord/UpdateChannelTimeTick` ||
-		fullMethod == `/milvus.proto.rootcoord.RootCoord/AllocTimestamp` {
-		return false
-	}
-	return true
+	return shouldTraceMethod(fullMethod)
 }
 
 // GetInterceptorOpts returns the Option of gRPC open-tracing

@@ -523,6 +523,7 @@ type OrderedReduceStream struct {
 	recvMu       sync.Mutex                                      // Serializes Recv and cleanup after cancellation.
 	childStreams *reduce.ChildStreams[*internalpb.SearchResults] // Receives and closes child streams.
 	childBuffers []orderedChildBuffer                            // Holds each child's current Chunk and Unit cursor.
+	readyScratch []*orderedChildBuffer                           // Reused per-hit ready buffer pointer slice.
 
 	nq                 int64                     // Number of query vectors in the request.
 	topK               int64                     // Requested candidate window, or group count for Search Group By.
@@ -530,7 +531,10 @@ type OrderedReduceStream struct {
 	metricType         string                    // Search metric carried by child and output Chunks.
 	currentQuery       int64                     // Query vector currently being reduced.
 	emittedPerQuery    []int64                   // Number of Units emitted for each query vector.
-	seenPKs            map[any]struct{}          // Per-vchannel Search: deduplicate PKs, including element indexes when present.
+	dedupPKs           bool                      // Per-vchannel Search: deduplicate PKs across segments/growing.
+	seenIntPKs         map[int64]struct{}        // Typed int64 PK dedup set (avoids interface boxing).
+	seenStrPKs         map[string]struct{}       // Typed VarChar PK dedup set (avoids interface boxing).
+	seenPKs            map[any]struct{}          // Fallback PK dedup set when element indexes are present.
 	groupByFieldIDs    []int64                   // Search Group By: field IDs identifying a group.
 	groupSize          int64                     // Search Group By: maximum accepted members per group.
 	groupOffset        int64                     // Search Group By: number of leading groups skipped.
@@ -601,8 +605,9 @@ func NewShardReduceStream(request *internalpb.SearchRequest, childStreams []Redu
 	if err != nil {
 		return nil, err
 	}
-	stream.(*OrderedReduceStream).seenPKs = make(map[any]struct{})
-	stream.(*OrderedReduceStream).groupOffset = 0
+	ordered := stream.(*OrderedReduceStream)
+	ordered.dedupPKs = true
+	ordered.groupOffset = 0
 	return stream, nil
 }
 
@@ -732,12 +737,16 @@ func (s *OrderedReduceStream) getReadyBuffers() ([]*orderedChildBuffer, error) {
 		return nil, err
 	}
 
-	readyBuffers := make([]*orderedChildBuffer, 0, len(s.childBuffers))
+	if s.readyScratch == nil {
+		s.readyScratch = make([]*orderedChildBuffer, 0, len(s.childBuffers))
+	}
+	readyBuffers := s.readyScratch[:0]
 	for i := range s.childBuffers {
 		if s.childBuffers[i].hasUnit() {
 			readyBuffers = append(readyBuffers, &s.childBuffers[i])
 		}
 	}
+	s.readyScratch = readyBuffers
 	return readyBuffers, nil
 }
 
@@ -746,19 +755,14 @@ func (s *OrderedReduceStream) acceptMetadata(chunk *internalpb.SearchResults, da
 		return
 	}
 	if s.metadata == nil {
-		emptyData := proto.Clone(data).(*schemapb.SearchResultData)
-		emptyData.Scores = nil
-		emptyData.Topks = make([]int64, s.nq)
-		emptyData.FieldsData = typeutil.PrepareResultFieldData(data.GetFieldsData(), 0)
-		emptyData.AllSearchCount = 0
-		emptyData.Distances = nil
-		emptyData.SearchIteratorV2Results = nil
-		emptyData.Recalls = nil
-		emptyData.HighlightResults = nil
-		emptyData.GroupByFieldValue = nil
-		emptyData.GroupByFieldValues = nil
-		emptyData.AggBuckets = nil
-		emptyData.AggTopks = nil
+		emptyData := &schemapb.SearchResultData{
+			NumQueries:       s.nq,
+			TopK:             s.topK,
+			Topks:            make([]int64, s.nq),
+			FieldsData:       typeutil.PrepareResultFieldData(data.GetFieldsData(), 0),
+			OutputFields:     append([]string(nil), data.GetOutputFields()...),
+			PrimaryFieldName: data.GetPrimaryFieldName(),
+		}
 		if data.GetElementIndices() != nil {
 			emptyData.ElementIndices = &schemapb.LongArray{}
 		}
@@ -824,6 +828,8 @@ func (s *OrderedReduceStream) produceNextUnit(readyBuffers []*orderedChildBuffer
 				}
 			}
 			s.currentQuery++
+			clear(s.seenIntPKs)
+			clear(s.seenStrPKs)
 			clear(s.seenPKs)
 			clear(s.groups)
 			s.groupCount = 0
@@ -859,6 +865,8 @@ func (s *OrderedReduceStream) produceNextUnit(readyBuffers []*orderedChildBuffer
 
 		if winner == -1 {
 			s.currentQuery++
+			clear(s.seenIntPKs)
+			clear(s.seenStrPKs)
 			clear(s.seenPKs)
 			clear(s.groups)
 			s.groupCount = 0
@@ -866,21 +874,48 @@ func (s *OrderedReduceStream) produceNextUnit(readyBuffers []*orderedChildBuffer
 		}
 
 		selected := readyBuffers[winner].front()
-		key := selected.pk()
-		if s.seenPKs != nil {
+		var elemKey any
+		var intPK int64
+		var strPK string
+		var dedupKind uint8 // 1 = int64, 2 = string, 3 = element composite
+		if s.dedupPKs {
 			if elements := selected.data.GetElementIndices(); elements != nil {
 				if selected.rowIndex >= int64(len(elements.GetData())) {
 					return nil, false, merr.WrapErrServiceInternalMsg("Search hit is missing its element index")
 				}
-				key = struct {
+				elemKey = struct {
 					pk           any
 					elementIndex int64
-				}{key, elements.GetData()[selected.rowIndex]}
-			}
-			if _, exists := s.seenPKs[key]; exists {
-				s.pop(readyBuffers[winner])
-				// Refill an emptied child before selecting another merge candidate.
-				return nil, false, nil
+				}{selected.pk(), elements.GetData()[selected.rowIndex]}
+				dedupKind = 3
+				if _, exists := s.seenPKs[elemKey]; exists {
+					s.pop(readyBuffers[winner])
+					return nil, false, nil
+				}
+			} else {
+				switch idField := selected.data.GetIds().GetIdField().(type) {
+				case *schemapb.IDs_IntId:
+					intPK = idField.IntId.Data[selected.rowIndex]
+					dedupKind = 1
+					if _, exists := s.seenIntPKs[intPK]; exists {
+						s.pop(readyBuffers[winner])
+						return nil, false, nil
+					}
+				case *schemapb.IDs_StrId:
+					strPK = idField.StrId.Data[selected.rowIndex]
+					dedupKind = 2
+					if _, exists := s.seenStrPKs[strPK]; exists {
+						s.pop(readyBuffers[winner])
+						return nil, false, nil
+					}
+				default:
+					elemKey = selected.pk()
+					dedupKind = 3
+					if _, exists := s.seenPKs[elemKey]; exists {
+						s.pop(readyBuffers[winner])
+						return nil, false, nil
+					}
+				}
 			}
 		}
 		var group *searchGroup
@@ -921,8 +956,22 @@ func (s *OrderedReduceStream) produceNextUnit(readyBuffers []*orderedChildBuffer
 
 		oneReduceResult := s.pop(readyBuffers[winner])
 		oneReduceResult.byteSize = unitBytes
-		if s.seenPKs != nil {
-			s.seenPKs[key] = struct{}{}
+		switch dedupKind {
+		case 1:
+			if s.seenIntPKs == nil {
+				s.seenIntPKs = make(map[int64]struct{}, int(min(s.topK*2, 1024)))
+			}
+			s.seenIntPKs[intPK] = struct{}{}
+		case 2:
+			if s.seenStrPKs == nil {
+				s.seenStrPKs = make(map[string]struct{}, int(min(s.topK*2, 1024)))
+			}
+			s.seenStrPKs[strPK] = struct{}{}
+		case 3:
+			if s.seenPKs == nil {
+				s.seenPKs = make(map[any]struct{}, int(min(s.topK*2, 1024)))
+			}
+			s.seenPKs[elemKey] = struct{}{}
 		}
 		if group != nil {
 			if group.count == 0 {
@@ -1037,12 +1086,26 @@ func buildSearchChunk(
 		}
 	}
 
+	var preallocIDs *schemapb.IDs
+	var dstIntIDs *schemapb.LongArray
+	var dstStrIDs *schemapb.StringArray
+	switch first.data.GetIds().GetIdField().(type) {
+	case *schemapb.IDs_IntId:
+		dstIntIDs = &schemapb.LongArray{Data: make([]int64, 0, len(units))}
+		preallocIDs = &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: dstIntIDs}}
+	case *schemapb.IDs_StrId:
+		dstStrIDs = &schemapb.StringArray{Data: make([]string, 0, len(units))}
+		preallocIDs = &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: dstStrIDs}}
+	default:
+		preallocIDs = &schemapb.IDs{}
+	}
+
 	data := &schemapb.SearchResultData{
 		NumQueries:       nq,
 		TopK:             topK,
 		FieldsData:       typeutil.PrepareResultFieldData(templateFields, int64(len(units))),
 		Scores:           make([]float32, 0, len(units)),
-		Ids:              &schemapb.IDs{},
+		Ids:              preallocIDs,
 		Topks:            make([]int64, nq),
 		OutputFields:     append([]string(nil), first.data.GetOutputFields()...),
 		PrimaryFieldName: first.data.GetPrimaryFieldName(),
@@ -1087,7 +1150,21 @@ func buildSearchChunk(
 		}
 
 		selected.Append(unit.result.HitLocations, unit.rowIndex)
-		typeutil.AppendPKs(data.Ids, unit.pk())
+		if dstIntIDs != nil {
+			if src, ok := unit.data.GetIds().GetIdField().(*schemapb.IDs_IntId); ok {
+				dstIntIDs.Data = append(dstIntIDs.Data, src.IntId.Data[unit.rowIndex])
+			} else {
+				typeutil.AppendPKs(data.Ids, unit.pk())
+			}
+		} else if dstStrIDs != nil {
+			if src, ok := unit.data.GetIds().GetIdField().(*schemapb.IDs_StrId); ok {
+				dstStrIDs.Data = append(dstStrIDs.Data, src.StrId.Data[unit.rowIndex])
+			} else {
+				typeutil.AppendPKs(data.Ids, unit.pk())
+			}
+		} else {
+			typeutil.AppendPKs(data.Ids, unit.pk())
+		}
 		data.Scores = append(data.Scores, unit.score())
 		data.Topks[unit.queryIndex]++
 		if unit.data.GetElementIndices() != nil {
@@ -1146,6 +1223,8 @@ func (s *OrderedReduceStream) closeChildren() error {
 		s.childBuffers[i] = orderedChildBuffer{}
 	}
 	s.metadata = nil
+	s.seenIntPKs = nil
+	s.seenStrPKs = nil
 	s.seenPKs = nil
 	s.groups = nil
 	return s.closeErr

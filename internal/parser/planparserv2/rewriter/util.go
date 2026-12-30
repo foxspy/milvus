@@ -1,12 +1,11 @@
 package rewriter
 
 import (
+	"cmp"
 	"fmt"
 	"math"
-	"sort"
+	"slices"
 	"strings"
-
-	"github.com/samber/lo"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
@@ -145,33 +144,69 @@ func sortGenericValues(values []*planpb.GenericValue) []*planpb.GenericValue {
 	}
 	switch kind {
 	case "bool":
-		sort.Slice(target, func(i, j int) bool {
-			return !target[i].GetBoolVal() && target[j].GetBoolVal()
+		cmpBool := func(a, b *planpb.GenericValue) int {
+			ab, bb := a.GetBoolVal(), b.GetBoolVal()
+			if ab == bb {
+				return 0
+			}
+			if !ab {
+				return -1
+			}
+			return 1
+		}
+		if !slices.IsSortedFunc(target, cmpBool) {
+			slices.SortFunc(target, cmpBool)
+		}
+		target = slices.CompactFunc(target, func(a, b *planpb.GenericValue) bool {
+			return a.GetBoolVal() == b.GetBoolVal()
 		})
-		target = lo.UniqBy(target, func(v *planpb.GenericValue) bool { return v.GetBoolVal() })
 	case "int64":
-		sort.Slice(target, func(i, j int) bool {
-			return target[i].GetInt64Val() < target[j].GetInt64Val()
+		cmpInt64 := func(a, b *planpb.GenericValue) int {
+			return cmp.Compare(a.GetInt64Val(), b.GetInt64Val())
+		}
+		if !slices.IsSortedFunc(target, cmpInt64) {
+			slices.SortFunc(target, cmpInt64)
+		}
+		target = slices.CompactFunc(target, func(a, b *planpb.GenericValue) bool {
+			return a.GetInt64Val() == b.GetInt64Val()
 		})
-		target = lo.UniqBy(target, func(v *planpb.GenericValue) int64 { return v.GetInt64Val() })
 	case "float":
-		sort.Slice(target, func(i, j int) bool {
-			a, b := target[i].GetFloatVal(), target[j].GetFloatVal()
-			// NaN sorts last to maintain strict weak ordering required by sort.Slice
-			if math.IsNaN(a) {
-				return false
+		cmpFloat := func(a, b *planpb.GenericValue) int {
+			fa, fb := a.GetFloatVal(), b.GetFloatVal()
+			na, nb := math.IsNaN(fa), math.IsNaN(fb)
+			if na && nb {
+				return 0
 			}
-			if math.IsNaN(b) {
-				return true
+			if na {
+				return 1
 			}
-			return a < b
+			if nb {
+				return -1
+			}
+			if fa < fb {
+				return -1
+			}
+			if fa > fb {
+				return 1
+			}
+			return 0
+		}
+		if !slices.IsSortedFunc(target, cmpFloat) {
+			slices.SortFunc(target, cmpFloat)
+		}
+		target = slices.CompactFunc(target, func(a, b *planpb.GenericValue) bool {
+			return a.GetFloatVal() == b.GetFloatVal()
 		})
-		target = lo.UniqBy(target, func(v *planpb.GenericValue) float64 { return v.GetFloatVal() })
 	case "string":
-		sort.Slice(target, func(i, j int) bool {
-			return target[i].GetStringVal() < target[j].GetStringVal()
+		cmpStr := func(a, b *planpb.GenericValue) int {
+			return cmp.Compare(a.GetStringVal(), b.GetStringVal())
+		}
+		if !slices.IsSortedFunc(target, cmpStr) {
+			slices.SortFunc(target, cmpStr)
+		}
+		target = slices.CompactFunc(target, func(a, b *planpb.GenericValue) bool {
+			return a.GetStringVal() == b.GetStringVal()
 		})
-		target = lo.UniqBy(target, func(v *planpb.GenericValue) string { return v.GetStringVal() })
 	}
 	if hasNil {
 		target = append(target, firstNil)

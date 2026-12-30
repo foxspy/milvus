@@ -32,6 +32,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdk "go.opentelemetry.io/otel/sdk/trace"
 	semconv "go.opentelemetry.io/otel/semconv/v1.4.0"
+	"go.opentelemetry.io/otel/trace/noop"
 
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -49,8 +50,8 @@ func Init() error {
 		return err
 	}
 
-	SetTracerProvider(exp, params.TraceCfg.SampleFraction.GetAsFloat())
 	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{}))
+	SetTracerProvider(exp, params.TraceCfg.SampleFraction.GetAsFloat())
 	mlog.Info(context.TODO(), "Init tracer finished", mlog.String("Exporter", params.TraceCfg.Exporter.GetValue()))
 	return nil
 }
@@ -67,6 +68,11 @@ func CloseTracerProvider(ctx context.Context) error {
 }
 
 func SetTracerProvider(exp sdk.SpanExporter, traceIDRatio float64) {
+	if exp == nil {
+		otel.SetTracerProvider(noop.NewTracerProvider())
+		NotifyTracerProviderUpdated()
+		return
+	}
 	tp := sdk.NewTracerProvider(
 		sdk.WithBatcher(exp),
 		sdk.WithResource(resource.NewWithAttributes(
@@ -79,6 +85,7 @@ func SetTracerProvider(exp sdk.SpanExporter, traceIDRatio float64) {
 		)),
 	)
 	otel.SetTracerProvider(tp)
+	NotifyTracerProviderUpdated()
 }
 
 // parseHeaders parses base64-encoded JSON headers string into map[string]string

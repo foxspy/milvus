@@ -29,48 +29,62 @@ func convertArrayValue(templateName string, templateValue *schemapb.TemplateArra
 	switch templateValue.GetData().(type) {
 	case *schemapb.TemplateArrayValue_BoolData:
 		elements := templateValue.GetBoolData().GetData()
-		arrayValues = make([]*planpb.GenericValue, len(elements))
-		for i, element := range elements {
-			arrayValues[i] = &planpb.GenericValue{
-				Val: &planpb.GenericValue_BoolVal{
-					BoolVal: element,
-				},
+		n := len(elements)
+		arrayValues = make([]*planpb.GenericValue, n)
+		if n > 0 {
+			vals := make([]planpb.GenericValue, n)
+			wrappers := make([]planpb.GenericValue_BoolVal, n)
+			for i, element := range elements {
+				wrappers[i].BoolVal = element
+				vals[i].Val = &wrappers[i]
+				arrayValues[i] = &vals[i]
 			}
 		}
 		elementType = schemapb.DataType_Bool
 	case *schemapb.TemplateArrayValue_LongData:
 		elements := templateValue.GetLongData().GetData()
-		arrayValues = make([]*planpb.GenericValue, len(elements))
-		for i, element := range elements {
-			arrayValues[i] = &planpb.GenericValue{
-				Val: &planpb.GenericValue_Int64Val{
-					Int64Val: element,
-				},
+		n := len(elements)
+		arrayValues = make([]*planpb.GenericValue, n)
+		if n > 0 {
+			vals := make([]planpb.GenericValue, n)
+			wrappers := make([]planpb.GenericValue_Int64Val, n)
+			for i, element := range elements {
+				wrappers[i].Int64Val = element
+				vals[i].Val = &wrappers[i]
+				arrayValues[i] = &vals[i]
 			}
 		}
 		elementType = schemapb.DataType_Int64
 	case *schemapb.TemplateArrayValue_DoubleData:
 		elements := templateValue.GetDoubleData().GetData()
-		arrayValues = make([]*planpb.GenericValue, len(elements))
-		for i, element := range elements {
+		for _, element := range elements {
 			if math.IsNaN(element) {
 				return nil, nanInFilterExprError()
 			}
-			arrayValues[i] = &planpb.GenericValue{
-				Val: &planpb.GenericValue_FloatVal{
-					FloatVal: element,
-				},
+		}
+		n := len(elements)
+		arrayValues = make([]*planpb.GenericValue, n)
+		if n > 0 {
+			vals := make([]planpb.GenericValue, n)
+			wrappers := make([]planpb.GenericValue_FloatVal, n)
+			for i, element := range elements {
+				wrappers[i].FloatVal = element
+				vals[i].Val = &wrappers[i]
+				arrayValues[i] = &vals[i]
 			}
 		}
 		elementType = schemapb.DataType_Double
 	case *schemapb.TemplateArrayValue_StringData:
 		elements := templateValue.GetStringData().GetData()
-		arrayValues = make([]*planpb.GenericValue, len(elements))
-		for i, element := range elements {
-			arrayValues[i] = &planpb.GenericValue{
-				Val: &planpb.GenericValue_StringVal{
-					StringVal: element,
-				},
+		n := len(elements)
+		arrayValues = make([]*planpb.GenericValue, n)
+		if n > 0 {
+			vals := make([]planpb.GenericValue, n)
+			wrappers := make([]planpb.GenericValue_StringVal, n)
+			for i, element := range elements {
+				wrappers[i].StringVal = element
+				vals[i].Val = &wrappers[i]
+				arrayValues[i] = &vals[i]
 			}
 		}
 		elementType = schemapb.DataType_VarChar

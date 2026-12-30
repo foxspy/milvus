@@ -56,115 +56,135 @@ func OptimizeSearchParams(ctx context.Context, req *querypb.SearchRequest, query
 		channelNum = 1
 	}
 
-	plan := planpb.PlanNode{}
-	err := proto.Unmarshal(serializedPlan, &plan)
-	if err != nil {
-		log.Warn(ctx, "failed to unmarshal plan", mlog.Err(err))
-		return nil, merr.WrapErrParameterInvalid("valid serialized search plan", "no unmarshalable one", err.Error())
+	var plan planpb.PlanNode
+	var queryInfo *planpb.QueryInfo
+	var vectorType planpb.VectorType
+	var fieldID int64
+	var withFilter bool
+	fastWire := false
+	if scanned, ok := scanVectorAnnsPlan(serializedPlan, true); ok {
+		fastWire = true
+		queryInfo = scanned.queryInfo
+		vectorType = scanned.vectorType
+		fieldID = scanned.fieldID
+		withFilter = scanned.hasPredicates
+	} else {
+		err := proto.Unmarshal(serializedPlan, &plan)
+		if err != nil {
+			log.Warn(ctx, "failed to unmarshal plan", mlog.Err(err))
+			return nil, merr.WrapErrParameterInvalid("valid serialized search plan", "no unmarshalable one", err.Error())
+		}
+		if _, ok := plan.GetNode().(*planpb.PlanNode_VectorAnns); !ok {
+			log.Warn(ctx, "not supported node type", mlog.String("nodeType", fmt.Sprintf("%T", plan.GetNode())))
+			return req, nil
+		}
+		anns := plan.GetVectorAnns()
+		queryInfo = anns.GetQueryInfo()
+		vectorType = anns.GetVectorType()
+		fieldID = anns.GetFieldId()
+		withFilter = anns.GetPredicates() != nil
 	}
 
-	switch plan.GetNode().(type) {
-	case *planpb.PlanNode_VectorAnns:
-		queryInfo := plan.GetVectorAnns().GetQueryInfo()
-		if queryInfo == nil {
-			return nil, merr.WrapErrParameterInvalidMsg("missing search query info")
-		}
-		var params map[string]any
-		autoInFilter, autoSampleRows, explicitInFilter := inspectInFilterSearchParams(queryInfo, isSecondStageSearch)
-		if explicitInFilter && queryInfo.GetHints() == "" {
-			queryInfo.Hints = inFilterHint
-		}
-		if useQueryHook {
-			// use shardNum * segments num in shard to estimate total segment number
-			estSegmentNum := numSegments * int(channelNum)
-			metrics.QueryNodeSearchHitSegmentNum.WithLabelValues(paramtable.GetStringNodeID(), fmt.Sprint(collectionId), metrics.SearchLabel).Observe(float64(estSegmentNum))
+	if queryInfo == nil {
+		return nil, merr.WrapErrParameterInvalidMsg("missing search query info")
+	}
+	var params map[string]any
+	autoInFilter, autoSampleRows, explicitInFilter := inspectInFilterSearchParams(queryInfo, isSecondStageSearch)
+	if explicitInFilter && queryInfo.GetHints() == "" {
+		queryInfo.Hints = inFilterHint
+	}
+	if useQueryHook {
+		// use shardNum * segments num in shard to estimate total segment number
+		estSegmentNum := numSegments * int(channelNum)
+		metrics.QueryNodeSearchHitSegmentNum.WithLabelValues(paramtable.GetStringNodeID(), fmt.Sprint(collectionId), metrics.SearchLabel).Observe(float64(estSegmentNum))
 
-			withFilter := (plan.GetVectorAnns().GetPredicates() != nil)
-			hasGroupBy := queryInfo.GetGroupByFieldId() >= 0 || len(queryInfo.GetGroupByFieldIds()) > 0
-			params = map[string]any{
-				common.TopKKey:         queryInfo.GetTopk(),
-				common.SearchParamKey:  queryInfo.GetSearchParams(),
-				common.SegmentNumKey:   estSegmentNum,
-				common.WithFilterKey:   withFilter && !isSecondStageSearch,
-				common.DataTypeKey:     int32(plan.GetVectorAnns().GetVectorType()),
-				common.WithOptimizeKey: paramtable.Get().AutoIndexConfig.EnableOptimize.GetAsBool() && req.GetReq().GetIsTopkReduce() && !hasGroupBy,
-				common.CollectionKey:   req.GetReq().GetCollectionID(),
-				common.RecallEvalKey:   req.GetReq().GetIsRecallEvaluation(),
-			}
-			if withFilter && channelNum > 1 {
-				params[common.ChannelNumKey] = channelNum
-			}
-			globalRefineEnable := paramtable.Get().AutoIndexConfig.GlobalRefineEnable.GetAsBool()
-			// Only check dim threshold and other conditions when global refine is enabled to reduce overhead
-			if globalRefineEnable && (req.GetReq().GetSearchType() == internalpb.SearchType_PURE_ANN_SEARCH_NO_FILTER || req.GetReq().GetSearchType() == internalpb.SearchType_PURE_ANN_SEARCH_WITH_FILTER) {
-				isFloatVector := plan.GetVectorAnns().GetVectorType() <= planpb.VectorType_BFloat16Vector && plan.GetVectorAnns().GetVectorType() >= planpb.VectorType_FloatVector
-				minDimThreshold := paramtable.Get().AutoIndexConfig.GlobalRefineMinDimThreshold.GetAsInt64()
-				// Disable global refine for group_by, non-float vector queries, and low-dimension vectors
-				if !hasGroupBy && isFloatVector && dimFunc(plan.GetVectorAnns().GetFieldId()) >= minDimThreshold {
-					params[common.SearchTopkRatioKey] = float32(paramtable.Get().AutoIndexConfig.GlobalRefineSearchTopkRatio.GetAsFloat())
-					params[common.RefineTopkRatioKey] = float32(paramtable.Get().AutoIndexConfig.GlobalRefineRefineTopkRatio.GetAsFloat())
-				}
-			}
-			err := queryHook.Run(params)
-			if err != nil {
-				log.Warn(ctx, "failed to execute queryHook", mlog.Err(err))
-				return nil, merr.WrapErrServiceUnavailable(err.Error(), "queryHook execution failed")
-			}
-			finalTopk := params[common.TopKKey].(int64)
-			isTopkReduce := req.GetReq().GetIsTopkReduce() && (finalTopk < queryInfo.GetTopk()) && !isSecondStageSearch
-			queryInfo.Topk = finalTopk
-			// Pass global refine decision to C++ via proto after hook validation
-			if globalRefineVal, ok := params[common.GlobalRefineKey]; ok && globalRefineVal.(bool) {
-				queryInfo.SearchTopkRatio = params[common.SearchTopkRatioKey].(float32)
-				queryInfo.RefineTopkRatio = params[common.RefineTopkRatioKey].(float32)
-				metrics.QueryNodeGlobalRefineCount.WithLabelValues(paramtable.GetStringNodeID(), fmt.Sprint(collectionId)).Inc()
-			} else {
-				queryInfo.SearchTopkRatio = 0
-				queryInfo.RefineTopkRatio = 0
-			}
-			req.Req.IsTopkReduce = isTopkReduce
-			if isRecallEvaluation, ok := params[common.RecallEvalKey]; ok {
-				req.Req.IsRecallEvaluation = isRecallEvaluation.(bool) && !hasGroupBy
-			} else {
-				req.Req.IsRecallEvaluation = false
+		hasGroupBy := queryInfo.GetGroupByFieldId() >= 0 || len(queryInfo.GetGroupByFieldIds()) > 0
+		params = map[string]any{
+			common.TopKKey:         queryInfo.GetTopk(),
+			common.SearchParamKey:  queryInfo.GetSearchParams(),
+			common.SegmentNumKey:   estSegmentNum,
+			common.WithFilterKey:   withFilter && !isSecondStageSearch,
+			common.DataTypeKey:     int32(vectorType),
+			common.WithOptimizeKey: paramtable.Get().AutoIndexConfig.EnableOptimize.GetAsBool() && req.GetReq().GetIsTopkReduce() && !hasGroupBy,
+			common.CollectionKey:   req.GetReq().GetCollectionID(),
+			common.RecallEvalKey:   req.GetReq().GetIsRecallEvaluation(),
+		}
+		if withFilter && channelNum > 1 {
+			params[common.ChannelNumKey] = channelNum
+		}
+		globalRefineEnable := paramtable.Get().AutoIndexConfig.GlobalRefineEnable.GetAsBool()
+		// Only check dim threshold and other conditions when global refine is enabled to reduce overhead
+		if globalRefineEnable && (req.GetReq().GetSearchType() == internalpb.SearchType_PURE_ANN_SEARCH_NO_FILTER || req.GetReq().GetSearchType() == internalpb.SearchType_PURE_ANN_SEARCH_WITH_FILTER) {
+			isFloatVector := vectorType <= planpb.VectorType_BFloat16Vector && vectorType >= planpb.VectorType_FloatVector
+			minDimThreshold := paramtable.Get().AutoIndexConfig.GlobalRefineMinDimThreshold.GetAsInt64()
+			// Disable global refine for group_by, non-float vector queries, and low-dimension vectors
+			if !hasGroupBy && isFloatVector && dimFunc(fieldID) >= minDimThreshold {
+				params[common.SearchTopkRatioKey] = float32(paramtable.Get().AutoIndexConfig.GlobalRefineSearchTopkRatio.GetAsFloat())
+				params[common.RefineTopkRatioKey] = float32(paramtable.Get().AutoIndexConfig.GlobalRefineRefineTopkRatio.GetAsFloat())
 			}
 		}
+		err := queryHook.Run(params)
+		if err != nil {
+			log.Warn(ctx, "failed to execute queryHook", mlog.Err(err))
+			return nil, merr.WrapErrServiceUnavailable(err.Error(), "queryHook execution failed")
+		}
+		finalTopk := params[common.TopKKey].(int64)
+		isTopkReduce := req.GetReq().GetIsTopkReduce() && (finalTopk < queryInfo.GetTopk()) && !isSecondStageSearch
+		queryInfo.Topk = finalTopk
+		// Pass global refine decision to C++ via proto after hook validation
+		if globalRefineVal, ok := params[common.GlobalRefineKey]; ok && globalRefineVal.(bool) {
+			queryInfo.SearchTopkRatio = params[common.SearchTopkRatioKey].(float32)
+			queryInfo.RefineTopkRatio = params[common.RefineTopkRatioKey].(float32)
+			metrics.QueryNodeGlobalRefineCount.WithLabelValues(paramtable.GetStringNodeID(), fmt.Sprint(collectionId)).Inc()
+		} else {
+			queryInfo.SearchTopkRatio = 0
+			queryInfo.RefineTopkRatio = 0
+		}
+		req.Req.IsTopkReduce = isTopkReduce
+		if isRecallEvaluation, ok := params[common.RecallEvalKey]; ok {
+			req.Req.IsRecallEvaluation = isRecallEvaluation.(bool) && !hasGroupBy
+		} else {
+			req.Req.IsRecallEvaluation = false
+		}
+	}
 
-		if useKnowhereDefaults {
-			if params == nil {
-				params = map[string]any{common.SearchParamKey: queryInfo.GetSearchParams()}
-			}
-			if err := paramtable.Get().KnowhereConfig.MergeIndexParamsJSON(indexType, paramtable.SearchStage, params); err != nil {
-				return nil, merr.WrapErrParameterInvalidMsg("invalid search params: %s", err.Error())
-			}
+	if useKnowhereDefaults {
+		if params == nil {
+			params = map[string]any{common.SearchParamKey: queryInfo.GetSearchParams()}
 		}
-		if params != nil {
-			queryInfo.SearchParams = params[common.SearchParamKey].(string)
+		if err := paramtable.Get().KnowhereConfig.MergeIndexParamsJSON(indexType, paramtable.SearchStage, params); err != nil {
+			return nil, merr.WrapErrParameterInvalidMsg("invalid search params: %s", err.Error())
 		}
-		if autoInFilter {
-			updatedSearchParams, err := setAutoInFilterFlag(queryInfo.GetSearchParams(), true, autoSampleRows)
-			if err != nil {
-				return nil, err
-			}
-			queryInfo.SearchParams = updatedSearchParams
-		}
-
-		changed, err := applyStrictGroupSettings(ctx, queryInfo)
+	}
+	if params != nil {
+		queryInfo.SearchParams = params[common.SearchParamKey].(string)
+	}
+	if autoInFilter {
+		updatedSearchParams, err := setAutoInFilterFlag(queryInfo.GetSearchParams(), true, autoSampleRows)
 		if err != nil {
 			return nil, err
 		}
-		if useQueryHook || useKnowhereDefaults || changed || autoInFilter || explicitInFilter {
-			serializedExprPlan, err := proto.Marshal(&plan)
-			if err != nil {
-				log.Warn(ctx, "failed to marshal optimized plan", mlog.Err(err))
-				return nil, merr.WrapErrParameterInvalid("marshalable search plan", "plan with marshal error", err.Error())
-			}
-			req.Req.SerializedExprPlan = serializedExprPlan
-		}
-		log.Debug(ctx, "optimized search params done", mlog.Any("queryInfo", queryInfo))
-	default:
-		log.Warn(ctx, "not supported node type", mlog.String("nodeType", fmt.Sprintf("%T", plan.GetNode())))
+		queryInfo.SearchParams = updatedSearchParams
 	}
+
+	changed, err := applyStrictGroupSettings(ctx, queryInfo)
+	if err != nil {
+		return nil, err
+	}
+	if useQueryHook || useKnowhereDefaults || changed || autoInFilter || explicitInFilter {
+		var serializedExprPlan []byte
+		if fastWire {
+			serializedExprPlan, err = spliceVectorAnnsQueryInfo(serializedPlan, queryInfo)
+		} else {
+			serializedExprPlan, err = proto.Marshal(&plan)
+		}
+		if err != nil {
+			log.Warn(ctx, "failed to marshal optimized plan", mlog.Err(err))
+			return nil, merr.WrapErrParameterInvalid("marshalable search plan", "plan with marshal error", err.Error())
+		}
+		req.Req.SerializedExprPlan = serializedExprPlan
+	}
+	log.Debug(ctx, "optimized search params done", mlog.Any("queryInfo", queryInfo))
 	return req, nil
 }
 

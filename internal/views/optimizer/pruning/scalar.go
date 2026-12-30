@@ -182,18 +182,22 @@ func NewTermExpr(values []storage.ScalarFieldValue) *TermExpr {
 
 func (te *TermExpr) Eval(evalCtx *EvalCtx) *bitset.BitSet {
 	localBst := bitset.New(evalCtx.size)
+	n := len(te.vals)
+	if n == 0 {
+		return localBst
+	}
+	minVal := te.vals[0]
+	maxVal := te.vals[n-1]
 	for i, segStat := range evalCtx.segmentStats {
 		fieldStat := &(segStat.FieldStats[0])
-		for _, val := range te.vals {
-			if val.GT(fieldStat.Max) {
-				// as the vals inside expr has been sorted before executed, if current val has exceeded the max, then
-				// no need to iterate over other values
-				break
-			}
-			if fieldStat.Min.LE(val) && (val).LE(fieldStat.Max) {
-				localBst.Set(uint(i))
-				break
-			}
+		if maxVal.LT(fieldStat.Min) || fieldStat.Max.LT(minVal) {
+			continue
+		}
+		idx := sort.Search(n, func(k int) bool {
+			return fieldStat.Min.LE(te.vals[k])
+		})
+		if idx < n && te.vals[idx].LE(fieldStat.Max) {
+			localBst.Set(uint(i))
 		}
 	}
 	return localBst
@@ -277,8 +281,10 @@ func ParseTermExpr(exprPb *planpb.TermExpr, parseCtx *ParseContext) (Expr, error
 	if exprPb.GetColumnInfo().GetFieldId() != parseCtx.keyFieldIDToPrune {
 		return nil, nil
 	}
-	scalarVals := make([]storage.ScalarFieldValue, 0)
-	for _, val := range exprPb.GetValues() {
+	values := exprPb.GetValues()
+	scalarVals := make([]storage.ScalarFieldValue, 0, len(values))
+	sorted := true
+	for _, val := range values {
 		innerVal, err := storage.NewScalarFieldValueFromGenericValue(parseCtx.dataType, val)
 		if err != nil {
 			// An out-of-range value cannot equal any row, so it is safe to skip.
@@ -289,10 +295,15 @@ func ParseTermExpr(exprPb *planpb.TermExpr, parseCtx *ParseContext) (Expr, error
 			}
 			return nil, err
 		}
+		if sorted && len(scalarVals) > 0 && innerVal.LT(scalarVals[len(scalarVals)-1]) {
+			sorted = false
+		}
 		scalarVals = append(scalarVals, innerVal)
 	}
 	// Internal PK plans bypass the expression rewriter and preserve caller ID
-	// order. Sort our converted values before Eval uses its upper-bound exit.
-	sort.Slice(scalarVals, func(i, j int) bool { return scalarVals[i].LT(scalarVals[j]) })
+	// order. Sort our converted values when needed before Eval uses binary search.
+	if !sorted {
+		sort.Slice(scalarVals, func(i, j int) bool { return scalarVals[i].LT(scalarVals[j]) })
+	}
 	return NewTermExpr(scalarVals), nil
 }

@@ -60,11 +60,65 @@ func ResolveSearchFilterStrategy(
 	if req.GetReq().GetIsAdvanced() {
 		return false, SanitizeSearchRequestInternalParams(req.GetReq())
 	}
-	if len(req.GetReq().GetSerializedExprPlan()) == 0 {
+	rawPlan := req.GetReq().GetSerializedExprPlan()
+	if len(rawPlan) == 0 {
 		return false, nil
 	}
+	policyHook, _ := queryHook.(extension.InFilterQueryHook)
+	if policyHook == nil {
+		policyHook = ActiveInFilterHook()
+	}
+	autoFilterEnabled := paramtable.Get().AutoIndexConfig.AutoFilterStrategyEnable.GetAsBool()
+
+	// Fast path: when we do not need anns.Predicates decoded for InFilterQueryHook,
+	// scan VectorANNS + QueryInfo via protowire and splice any updated QueryInfo
+	// without unmarshaling or re-marshaling large predicate trees.
+	if !(autoFilterEnabled && policyHook != nil) {
+		if scanned, ok := scanVectorAnnsPlan(rawPlan, true); ok {
+			queryInfo := scanned.queryInfo
+			if queryInfo == nil {
+				return false, nil
+			}
+			params, hadInternal, err := decodeSanitizedSearchParams(queryInfo.GetSearchParams())
+			if err != nil {
+				return false, err
+			}
+			explicitHint := extractExplicitHint(queryInfo, params)
+			if !isKnownFilterHint(explicitHint) {
+				if hadInternal {
+					return false, spliceUpdatedSearchParams(req, rawPlan, queryInfo, params)
+				}
+				return false, nil
+			}
+			if autoFilterEnabled {
+				hadExplicitHint := clearExplicitHint(queryInfo, params)
+				if hadInternal || hadExplicitHint {
+					return false, spliceUpdatedSearchParams(req, rawPlan, queryInfo, params)
+				}
+				return false, nil
+			}
+			_, isRange := params[searchRadiusKey]
+			useInFilter := explicitHint == inFilterHint && !isRange && scanned.hasPredicates
+			if useInFilter {
+				needUpdate := hadInternal
+				if queryInfo.GetHints() != inFilterHint {
+					queryInfo.Hints = inFilterHint
+					needUpdate = true
+				}
+				if needUpdate {
+					return true, spliceUpdatedSearchParams(req, rawPlan, queryInfo, params)
+				}
+				return true, nil
+			}
+			if hadInternal {
+				return false, spliceUpdatedSearchParams(req, rawPlan, queryInfo, params)
+			}
+			return false, nil
+		}
+	}
+
 	var plan planpb.PlanNode
-	if proto.Unmarshal(req.GetReq().GetSerializedExprPlan(), &plan) != nil {
+	if proto.Unmarshal(rawPlan, &plan) != nil {
 		return false, nil
 	}
 	anns := plan.GetVectorAnns()
@@ -85,11 +139,6 @@ func ResolveSearchFilterStrategy(
 		return false, nil
 	}
 
-	policyHook, _ := queryHook.(extension.InFilterQueryHook)
-	if policyHook == nil {
-		policyHook = ActiveInFilterHook()
-	}
-	autoFilterEnabled := paramtable.Get().AutoIndexConfig.AutoFilterStrategyEnable.GetAsBool()
 	_, isRange := params[searchRadiusKey]
 	effectiveIndexType := indexType
 	if effectiveIndexType == "" || effectiveIndexType == common.AutoIndexName {
@@ -236,6 +285,25 @@ func applyAutoInFilterParams(params map[string]json.RawMessage, enabled bool, sa
 	return nil
 }
 
+func spliceUpdatedSearchParams(
+	req *querypb.SearchRequest,
+	rawPlan []byte,
+	queryInfo *planpb.QueryInfo,
+	params map[string]json.RawMessage,
+) error {
+	encoded, err := json.Marshal(params)
+	if err != nil {
+		return err
+	}
+	queryInfo.SearchParams = string(encoded)
+	serialized, err := spliceVectorAnnsQueryInfo(rawPlan, queryInfo)
+	if err != nil {
+		return merr.WrapErrParameterInvalid("marshalable search plan", "plan with marshal error", err.Error())
+	}
+	req.Req.SerializedExprPlan = serialized
+	return nil
+}
+
 func marshalUpdatedSearchParams(
 	req *querypb.SearchRequest,
 	plan *planpb.PlanNode,
@@ -303,6 +371,30 @@ func SanitizeSearchRequestInternalParams(req *internalpb.SearchRequest) error {
 }
 
 func sanitizeSerializedPlanBytes(serialized []byte) ([]byte, bool, error) {
+	if scanned, ok := scanVectorAnnsPlan(serialized, true); ok {
+		queryInfo := scanned.queryInfo
+		if queryInfo == nil {
+			return serialized, false, nil
+		}
+		params, hadInternal, err := decodeSanitizedSearchParams(queryInfo.GetSearchParams())
+		if err != nil {
+			return nil, false, err
+		}
+		if !hadInternal {
+			return serialized, false, nil
+		}
+		encoded, err := json.Marshal(params)
+		if err != nil {
+			return nil, false, err
+		}
+		queryInfo.SearchParams = string(encoded)
+		updated, err := spliceVectorAnnsQueryInfo(serialized, queryInfo)
+		if err != nil {
+			return nil, false, merr.WrapErrParameterInvalid("marshalable search plan", "plan with marshal error", err.Error())
+		}
+		return updated, true, nil
+	}
+
 	var plan planpb.PlanNode
 	if proto.Unmarshal(serialized, &plan) != nil {
 		return serialized, false, nil

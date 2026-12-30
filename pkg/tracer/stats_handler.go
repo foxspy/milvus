@@ -23,7 +23,11 @@ import (
 
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/baggage"
 	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
+	"go.opentelemetry.io/otel/trace/noop"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/stats"
 )
 
@@ -40,9 +44,126 @@ type dynamicOtelGrpcStatsHandler struct {
 	handler atomic.Pointer[stats.Handler]
 }
 
+func isNoopTracerProvider() bool {
+	_, ok := otel.GetTracerProvider().(noop.TracerProvider)
+	return ok
+}
+
+type metadataCarrier metadata.MD
+
+func (m metadataCarrier) Get(key string) string {
+	vals := metadata.MD(m).Get(key)
+	if len(vals) == 0 {
+		return ""
+	}
+	return vals[0]
+}
+
+func (m metadataCarrier) Set(key, val string) {
+	metadata.MD(m).Set(key, val)
+}
+
+func (m metadataCarrier) Keys() []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	return out
+}
+
+// noopServerStatsHandler skips otelgrpc span/metric attribute allocations when
+// tracing is disabled, while still extracting incoming traceparent /
+// client_request_id headers so mlog logs traceID cleanly.
+type noopServerStatsHandler struct{}
+
+func (noopServerStatsHandler) TagRPC(ctx context.Context, info *stats.RPCTagInfo) context.Context {
+	if info != nil && !shouldTraceMethod(info.FullMethodName) {
+		return ctx
+	}
+	md, ok := metadata.FromIncomingContext(ctx)
+	if !ok || len(md) == 0 {
+		return ctx
+	}
+	hasTraceParent := len(md["traceparent"]) > 0
+	hasBaggage := len(md["baggage"]) > 0
+	hasClientReqID := len(md[clientRequestIDKey]) > 0 || len(md[clientRequestIDKeyLegacy]) > 0
+	if !hasTraceParent && !hasBaggage && !hasClientReqID {
+		return ctx
+	}
+	carrier := metadataCarrier(md)
+	if hasTraceParent {
+		ctx = (propagation.TraceContext{}).Extract(ctx, carrier)
+	}
+	if hasBaggage {
+		ctx = (propagation.Baggage{}).Extract(ctx, carrier)
+	}
+	if hasClientReqID {
+		ctx = (clientRequestIDPropagator{}).Extract(ctx, carrier)
+	}
+	return ctx
+}
+
+func (noopServerStatsHandler) HandleRPC(context.Context, stats.RPCStats) {}
+func (noopServerStatsHandler) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context {
+	return ctx
+}
+func (noopServerStatsHandler) HandleConn(context.Context, stats.ConnStats) {}
+
+// noopClientStatsHandler skips otelgrpc span/metric attribute allocations when
+// tracing is disabled, while forwarding any active traceID / baggage in ctx.
+type noopClientStatsHandler struct{}
+
+func (noopClientStatsHandler) TagRPC(ctx context.Context, info *stats.RPCTagInfo) context.Context {
+	if info != nil && !shouldTraceMethod(info.FullMethodName) {
+		return ctx
+	}
+	hasSpan := trace.SpanContextFromContext(ctx).IsValid()
+	hasBaggage := len(baggage.FromContext(ctx).Members()) > 0
+	if !hasSpan && !hasBaggage {
+		return ctx
+	}
+	md, ok := metadata.FromOutgoingContext(ctx)
+	if ok {
+		md = md.Copy()
+	} else {
+		md = metadata.MD{}
+	}
+	carrier := metadataCarrier(md)
+	if hasSpan {
+		(propagation.TraceContext{}).Inject(ctx, carrier)
+	}
+	if hasBaggage {
+		(propagation.Baggage{}).Inject(ctx, carrier)
+	}
+	return metadata.NewOutgoingContext(ctx, md)
+}
+
+func (noopClientStatsHandler) HandleRPC(context.Context, stats.RPCStats) {}
+func (noopClientStatsHandler) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context {
+	return ctx
+}
+func (noopClientStatsHandler) HandleConn(context.Context, stats.ConnStats) {}
+
+func buildServerStatsHandler() stats.Handler {
+	if isNoopTracerProvider() {
+		return noopServerStatsHandler{}
+	}
+	return otelgrpc.NewServerHandler(getServerHandlerOpts()...)
+}
+
+func buildClientStatsHandler() stats.Handler {
+	if isNoopTracerProvider() {
+		return noopClientStatsHandler{}
+	}
+	return otelgrpc.NewClientHandler(
+		otelgrpc.WithInterceptorFilter(filterFunc),
+		otelgrpc.WithTracerProvider(otel.GetTracerProvider()),
+	)
+}
+
 func getDynamicServerHandler() *dynamicOtelGrpcStatsHandler {
 	initServerOnce.Do(func() {
-		statsHandler := otelgrpc.NewServerHandler(getServerHandlerOpts()...)
+		statsHandler := buildServerStatsHandler()
 
 		dynamicServerHandler = &dynamicOtelGrpcStatsHandler{}
 		dynamicServerHandler.handler.Store(&statsHandler)
@@ -53,10 +174,7 @@ func getDynamicServerHandler() *dynamicOtelGrpcStatsHandler {
 
 func getDynamicClientHandler() *dynamicOtelGrpcStatsHandler {
 	initClientOnce.Do(func() {
-		statsHandler := otelgrpc.NewClientHandler(
-			otelgrpc.WithInterceptorFilter(filterFunc),
-			otelgrpc.WithTracerProvider(otel.GetTracerProvider()),
-		)
+		statsHandler := buildClientStatsHandler()
 
 		dynamicClientHandler = &dynamicOtelGrpcStatsHandler{}
 		dynamicClientHandler.handler.Store(&statsHandler)
@@ -77,16 +195,10 @@ func GetDynamicOtelGrpcClientStatsHandler() stats.Handler {
 
 func NotifyTracerProviderUpdated() {
 	serverhandler := getDynamicServerHandler()
-	statsHandler := otelgrpc.NewServerHandler(getServerHandlerOpts()...)
-
-	serverhandler.setHandler(statsHandler)
+	serverhandler.setHandler(buildServerStatsHandler())
 
 	clientHandler := getDynamicClientHandler()
-	statsHandler = otelgrpc.NewClientHandler(
-		otelgrpc.WithInterceptorFilter(filterFunc),
-		otelgrpc.WithTracerProvider(otel.GetTracerProvider()),
-	)
-	clientHandler.setHandler(statsHandler)
+	clientHandler.setHandler(buildClientStatsHandler())
 }
 
 func getServerHandlerOpts() []otelgrpc.Option {
@@ -106,7 +218,11 @@ func getServerHandlerOpts() []otelgrpc.Option {
 }
 
 func (h *dynamicOtelGrpcStatsHandler) getHandler() stats.Handler {
-	return *h.handler.Load()
+	ptr := h.handler.Load()
+	if ptr == nil {
+		return nil
+	}
+	return *ptr
 }
 
 func (h *dynamicOtelGrpcStatsHandler) setHandler(handler stats.Handler) {
