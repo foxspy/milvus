@@ -52,7 +52,7 @@ func (c *Callbacks) createIndexV2AckCallback(ctx context.Context, result message
 	default:
 	}
 	if c.Meta != nil {
-		c.Meta.NotifyClusterMaintenance(index.IndexInfo.CollectionID)
+		c.Meta.NotifyClusterMaintenance(fieldIndex.IndexInfo.CollectionID)
 	}
 	return nil
 }

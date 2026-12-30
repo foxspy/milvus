@@ -392,7 +392,6 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 	}
 	hasTTLField := t.ttlFieldID >= common.StartOfUserFieldID
 	trackDelta := t.deltaTracker != nil && seg.GetClusterGroupId() > 0 && (len(input.delta) > 0 || t.plan.GetCollectionTtl() > 0 || hasTTLField)
-	var totalRowsRead int64
 
 	records := storage.NewRecordIterator(input.reader)
 	defer records.Release()
