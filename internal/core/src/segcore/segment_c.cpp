@@ -914,7 +914,7 @@ namespace {
 
 std::unique_ptr<milvus::SearchResult>
 ExecuteSingleSegmentSearchWithSnapshot(
-    const milvus::tracer::TraceContextCopy& parent,
+    const milvus::tracer::OwnedTraceContext& parent,
     milvus::segcore::SegmentInterface* segment,
     const milvus::query::Plan* plan,
     const milvus::query::PlaceholderGroup* phg_ptr,
