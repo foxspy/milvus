@@ -46,16 +46,17 @@ const (
 // using process-cached HeadIndex + BitsetView (Vector) or ScalarClusterSpec.ranges binary search (Scalar),
 // isolating NULL rows into is_null_group.
 type stableMapping struct {
-	isScalar        bool
-	scope           *clusteringpb.ClusterScope
-	snapshot        *clusterutil.Snapshot
-	snapshotMeta    *clusteringpb.ClusterStatsSnapshot
-	snapshotVersion int64
-	specialGID      int64
-	scalarNullGID   int64
-	writableGIDs    []int64
-	groups          map[int64]*shuffleGroupBuffer
-	scalarRanges    []*clusteringpb.ScalarGroupRange
+	isScalar              bool
+	compositeSortedOutput bool
+	scope                 *clusteringpb.ClusterScope
+	snapshot              *clusterutil.Snapshot
+	snapshotMeta          *clusteringpb.ClusterStatsSnapshot
+	snapshotVersion       int64
+	specialGID            int64
+	scalarNullGID         int64
+	writableGIDs          []int64
+	groups                map[int64]*shuffleGroupBuffer
+	scalarRanges          []*clusteringpb.ScalarGroupRange
 
 	// Vector HeadIndex + BitsetView routing + lazy col-7 linear fallback
 	cmAdapter       storage.ChunkManager
@@ -216,6 +217,14 @@ func (t *clusterShuffleCompactionTask) mapStableSinglePass(ctx context.Context) 
 	segments := make([]*datapb.CompactionSegment, 0, len(t.groupBuffers))
 	for _, buffer := range t.groupBuffers {
 		segments = append(segments, buffer.GetCompactionSegments()...)
+	}
+	if t.stable != nil && t.stable.compositeSortedOutput {
+		for _, seg := range segments {
+			if seg.GetNumOfRows() > 0 {
+				seg.IsSorted = false
+				seg.IsSortedByNamespace = true
+			}
+		}
 	}
 	return segments, nil
 }

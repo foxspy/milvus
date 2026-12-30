@@ -256,7 +256,7 @@ func (r *segmentReadiness) PKLookupReady(segment *SegmentInfo) bool {
 	// data_sorted is the legacy access path; pk_indexed is served by segment
 	// index meta (design R1/R2) — the segment index catalog, not a SegmentInfo
 	// mirror, is the authority.
-	dataSorted := segment.GetIsSorted() || segment.GetIsSortedByNamespace()
+	dataSorted := segment.GetIsSorted() || (!r.pkPolicy.HasClusteringKey() && segment.GetIsSortedByNamespace())
 	if r.pkPolicy.FieldID == 0 || (dataSorted && r.pkPolicy.mode == pkReadyPolicyEither) {
 		return dataSorted
 	}
@@ -269,8 +269,9 @@ func (r *segmentReadiness) PKLookupFailure(segment *SegmentInfo) (string, bool) 
 	if !r.RequireSorted || r.pkPolicy.FieldID == 0 || r.indexMeta == nil {
 		return "", false
 	}
+	dataSorted := segment.GetIsSorted() || (!r.pkPolicy.HasClusteringKey() && segment.GetIsSortedByNamespace())
 	if r.pkPolicy.mode == pkReadyPolicyEither &&
-		((EnableSortCompaction() && r.pkPolicy.AllowsSort(segment, r.indexMeta)) || segment.GetIsSorted() || segment.GetIsSortedByNamespace()) {
+		((EnableSortCompaction() && r.pkPolicy.AllowsSort(segment, r.indexMeta)) || dataSorted) {
 		return "", false
 	}
 	return r.indexMeta.GetPKLookupIndexFailure(r.collectionID, segment.GetID(), r.pkPolicy.FieldID)

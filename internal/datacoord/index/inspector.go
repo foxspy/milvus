@@ -480,7 +480,7 @@ func (i *IndexInspector) missingIndexTasks(collectionID UniqueID, segments []*me
 					missing.Insert(segment.GetID())
 				}
 			})
-		} else if requireSort && !segment.GetIsSorted() {
+		} else if requireSort && !segment.GetIsSorted() && !segment.GetIsSortedByNamespace() {
 			continue
 		}
 		ids = append(ids, segment.GetID())
@@ -583,7 +583,7 @@ func (i *IndexInspector) processIndexSegments(ctx context.Context, withPending b
 
 func (i *IndexInspector) createIndexesForSegment(ctx context.Context, segment *meta.SegmentInfo) error {
 	pk, requireSort := i.segmentIndexPolicy(segment.CollectionID)
-	if requireSort && !segment.GetIsSorted() && !pk.Builds(segment) {
+	if requireSort && !segment.GetIsSorted() && !segment.GetIsSortedByNamespace() && !pk.Builds(segment) {
 		mlog.Debug(ctx, "segment is not sorted by pk, skip create indexes", mlog.FieldSegmentID(segment.GetID()))
 		return nil
 	}

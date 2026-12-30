@@ -373,6 +373,9 @@ func (w *walAdaptorImpl) buildPlannedQueryForLease(ctx context.Context, req *vie
 		planned.ExecutionSummary.GlobalOptimizer.Flags |= 1 << viewpb.GlobalOptimizerExecutionSummary_PrunedByVectorFiltering
 	}
 	if search := plan.GetLegacySearchRequest(); search != nil && !*skipSearch {
+		if readRuntime.HasClusterIndex() {
+			search.IsTopkReduce = false
+		}
 		planned.ClientOptimizeInfo, err = searchOptimizationInfo(plan, lease.View, readRuntime)
 		if err != nil {
 			return nil, err

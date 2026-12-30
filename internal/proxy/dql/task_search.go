@@ -30,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/scheduler"
 	"github.com/milvus-io/milvus/internal/proxy/search_agg"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
+	"github.com/milvus-io/milvus/internal/util/clustering"
 	"github.com/milvus-io/milvus/internal/util/exprutil"
 	"github.com/milvus-io/milvus/internal/util/function/chain"
 	"github.com/milvus-io/milvus/internal/util/function/embedding"
@@ -421,6 +422,12 @@ func (t *SearchTask) PreExecute(ctx context.Context) (retErr error) {
 	t.partitionKeyIsolation = collectionInfo.PartitionKeyIsolation
 	t.resolvedDBName = collectionInfo.DBName
 	t.resolvedCollectionName = collectionInfo.Schema.GetName()
+	if clustering.GetClusteringKeyField(t.schema.CollectionSchema) != nil {
+		// Any Cluster Index collection (Scalar or Vector) physically groups rows
+		// into non-uniform segments, invalidating TopKReduce's uniform distribution
+		// assumption across both Search and HybridSearch.
+		t.SearchRequest.IsTopkReduce = false
+	}
 
 	t.partitionKeyMode = t.schema.IsPartitionKeyCollection()
 	if err := common.CheckNamespaceUnsupported(t.request.Namespace); err != nil {

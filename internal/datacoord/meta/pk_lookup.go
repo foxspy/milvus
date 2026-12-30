@@ -26,8 +26,13 @@ import (
 // PKLookupPolicy is computed once per collection scan. The zero value keeps
 // legacy sort scheduling, including when collection metadata is unavailable.
 type PKLookupPolicy struct {
-	FieldID int64
-	mode    string
+	FieldID          int64
+	mode             string
+	hasClusteringKey bool
+}
+
+func (p PKLookupPolicy) HasClusteringKey() bool {
+	return p.hasClusteringKey
 }
 
 func NewPKLookupPolicy(collection *CollectionInfo) PKLookupPolicy {
@@ -52,19 +57,20 @@ func hasSchemaClusteringKey(schema *schemapb.CollectionSchema) bool {
 // policy is set to "sorted") because ClusterShuffle outputs omit physical sorting.
 func PKLookupPolicyForSchema(schema *schemapb.CollectionSchema) PKLookupPolicy {
 	mode := resolvePKReadyPolicy()
+	hasClustering := hasSchemaClusteringKey(schema)
 	if mode != pkReadyPolicyEither && mode != pkReadyPolicyPkIndexed {
-		if hasSchemaClusteringKey(schema) {
+		if hasClustering {
 			if id := indexparams.PKLookupFieldID(schema); id != 0 {
-				return PKLookupPolicy{FieldID: id, mode: pkReadyPolicyEither}
+				return PKLookupPolicy{FieldID: id, mode: pkReadyPolicyEither, hasClusteringKey: true}
 			}
 		}
-		return PKLookupPolicy{mode: mode}
+		return PKLookupPolicy{mode: mode, hasClusteringKey: hasClustering}
 	}
 	id := indexparams.PKLookupFieldID(schema)
 	if id == 0 {
-		return PKLookupPolicy{mode: pkReadyPolicySorted}
+		return PKLookupPolicy{mode: pkReadyPolicySorted, hasClusteringKey: hasClustering}
 	}
-	return PKLookupPolicy{FieldID: id, mode: mode}
+	return PKLookupPolicy{FieldID: id, mode: mode, hasClusteringKey: hasClustering}
 }
 
 // Builds includes visible L1/L2 segments and staged compaction outputs. A
@@ -75,7 +81,7 @@ func (p PKLookupPolicy) Builds(segment *SegmentInfo) bool {
 	if p.FieldID == 0 || segment.GetNumOfRows() <= 0 || segment.GetIsImporting() || segment.GetLevel() == datapb.SegmentLevel_L0 {
 		return false
 	}
-	if segment.GetIsSorted() || segment.GetIsSortedByNamespace() {
+	if segment.GetIsSorted() || (!p.hasClusteringKey && segment.GetIsSortedByNamespace()) {
 		return p.mode == pkReadyPolicyPkIndexed
 	}
 	if !segment.GetIsInvisible() {

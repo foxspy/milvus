@@ -102,7 +102,9 @@ type clusterShuffleCompactionTask struct {
 
 type shuffleGroupBuffer struct {
 	id        int
+	ctx       context.Context
 	writer    *MultiSegmentWriter
+	sorter    *compositeExternalSorter
 	builder   *storage.RecordBuilder
 	appendErr error
 	closed    bool
@@ -112,6 +114,7 @@ type shuffleGroupBuffer struct {
 func newShuffleGroupBuffer(id int, writer *MultiSegmentWriter) *shuffleGroupBuffer {
 	return &shuffleGroupBuffer{
 		id:     id,
+		ctx:    context.Background(),
 		writer: writer,
 	}
 }
@@ -141,7 +144,7 @@ func (b *shuffleGroupBuffer) appendSelected(r storage.Record, rows []int) error 
 		return merr.WrapErrServiceInternalMsg("cannot write to closed shuffle group buffer")
 	}
 	if b.builder == nil {
-		if b.writer.storageVersion == storage.StorageV3 {
+		if b.writer.storageVersion == storage.StorageV3 && b.sorter == nil {
 			b.builder = storage.NewRecordBuilderWithFieldID(b.writer.schema)
 		} else {
 			b.builder = storage.NewRecordBuilder(b.writer.schema)
@@ -184,7 +187,13 @@ func (b *shuffleGroupBuffer) writeRecord() error {
 	}
 	record := b.builder.Build()
 	defer record.Release()
-	if err := b.writer.Write(record); err != nil {
+	var err error
+	if b.sorter != nil {
+		err = b.sorter.Write(b.ctx, record)
+	} else {
+		err = b.writer.Write(record)
+	}
+	if err != nil {
 		b.appendErr = err
 		b.releaseBuilder()
 		return err
@@ -198,6 +207,9 @@ func (b *shuffleGroupBuffer) FlushChunk() error {
 	if err := b.writeRecord(); err != nil {
 		return err
 	}
+	if b.sorter != nil {
+		return b.sorter.SpillRun(b.ctx)
+	}
 	return b.writer.FlushChunk()
 }
 
@@ -208,8 +220,16 @@ func (b *shuffleGroupBuffer) Close() error {
 	if b.closed {
 		return nil
 	}
-	defer func() { b.closed = true }()
+	defer func() {
+		b.closed = true
+		if b.sorter != nil {
+			b.sorter.Cleanup()
+		}
+	}()
 	err := b.writeRecord()
+	if err == nil && b.sorter != nil {
+		err = b.sorter.Finish(b.ctx, b.writer, b.writer.batchBytes)
+	}
 	var closeErr error
 	if err != nil {
 		closeErr = b.writer.Abort()
@@ -236,10 +256,12 @@ func (b *shuffleGroupBuffer) pressureBytes() uint64 {
 	b.lock.RLock()
 	defer b.lock.RUnlock()
 	var size uint64
-	// Packed multipart buffers cannot be released by FlushChunk (FlushChunk is a no-op
-	// and GetBufferUncompressed returns the static multiPartUploadSize); only count
-	// flushable V1 writer buffers and in-flight Arrow RecordBuilder batches.
-	if b.writer.storageVersion == storage.StorageV1 {
+	if b.sorter != nil {
+		size = b.sorter.BufferedBytes()
+	} else if b.writer.storageVersion == storage.StorageV1 {
+		// Packed multipart buffers cannot be released by FlushChunk (FlushChunk is a no-op
+		// and GetBufferUncompressed returns the static multiPartUploadSize); only count
+		// flushable V1 writer buffers and in-flight Arrow RecordBuilder batches.
 		size = b.writer.GetBufferUncompressed()
 	}
 	if b.builder != nil {
@@ -537,12 +559,28 @@ func (t *clusterShuffleCompactionTask) prepareClusterShuffle(ctx context.Context
 		}
 		slices.Sort(m.writableGIDs)
 		t.stable = m
+		var extSortFields []int64
+		var perGroupRunBytes uint64
+		if t.lobContext == nil && importutilv2.UsesCompositeSortOrder(t.plan.GetSchema()) {
+			if _, mergeSorted := t.canMergeSortedScalarShuffle(t.plan.GetSegmentBinlogs()); mergeSorted {
+				m.compositeSortedOutput = true
+			} else if fields, sErr := importutilv2.SortFieldIDs(t.plan.GetSchema()); sErr == nil && len(fields) == 2 && fields[0] == t.clusteringKeyField.GetFieldID() {
+				extSortFields = fields
+				m.compositeSortedOutput = true
+				highWM := uint64(max(int64(4<<20), t.getMemoryBufferHighWatermark()))
+				perGroupRunBytes = max(uint64(4<<20), min(uint64(64<<20), highWM/uint64(max(1, len(m.writableGIDs)))))
+			}
+		}
 		for _, gid := range m.writableGIDs {
 			writer, wErr := t.newStableBucketWriter(ctx, gid, m.snapshotVersion, true)
 			if wErr != nil {
 				return wErr
 			}
 			b := newShuffleGroupBuffer(len(t.groupBuffers), writer)
+			b.ctx = ctx
+			if len(extSortFields) == 2 {
+				b.sorter = newCompositeExternalSorter(t.plan.GetSchema(), extSortFields, perGroupRunBytes)
+			}
 			m.groups[gid] = b
 			t.groupBuffers = append(t.groupBuffers, b)
 		}
@@ -697,7 +735,7 @@ func (t *clusterShuffleCompactionTask) openShuffleSegmentReader(
 func (t *clusterShuffleCompactionTask) canMergeSortedScalarShuffle(
 	inputSegments []*datapb.CompactionSegmentBinlogs,
 ) ([]int64, bool) {
-	if t.stable == nil || !t.stable.isScalar || t.lobContext != nil || len(inputSegments) <= 1 {
+	if t.stable == nil || !t.stable.isScalar || t.lobContext != nil || len(inputSegments) == 0 {
 		return nil, false
 	}
 	maxSegs := t.compactionParams.MaxSegmentMergeSort
@@ -1354,7 +1392,14 @@ func (t *clusterShuffleCompactionTask) flushLargestBuffers(ctx context.Context) 
 
 func (t *clusterShuffleCompactionTask) flushAll() error {
 	var group errgroup.Group
-	group.SetLimit(16)
+	limit := 16
+	for _, buffer := range t.groupBuffers {
+		if buffer.sorter != nil {
+			limit = 2
+			break
+		}
+	}
+	group.SetLimit(limit)
 	for _, buffer := range t.groupBuffers {
 		group.Go(buffer.Close)
 	}
@@ -1368,6 +1413,9 @@ func (t *clusterShuffleCompactionTask) cleanUp(ctx context.Context) {
 	for _, buffer := range t.groupBuffers {
 		buffer.lock.Lock()
 		buffer.releaseBuilder()
+		if buffer.sorter != nil {
+			buffer.sorter.Cleanup()
+		}
 		var err error
 		if !buffer.closed {
 			err = buffer.writer.Abort()

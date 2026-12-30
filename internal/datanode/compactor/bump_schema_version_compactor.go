@@ -934,6 +934,7 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 		Manifest:               manifestPath,
 		ExpirQuantiles:         expirQuantiles,
 		IsSorted:               segment.GetIsSorted(),
+		IsSortedByNamespace:    segment.GetIsSortedByNamespace(),
 		// Stats: insert aggregates from the freshly emitted insert logs,
 		// stats footprint from the writer's tracked counter. V3 writers
 		// leave statsLog/bm25StatsLogs nil because stats live in the

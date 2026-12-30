@@ -11,6 +11,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walview"
+	"github.com/milvus-io/milvus/internal/util/clustering"
 	"github.com/milvus-io/milvus/internal/util/clusterquery"
 	"github.com/milvus-io/milvus/internal/util/function"
 	"github.com/milvus-io/milvus/internal/util/segcore"
@@ -504,6 +505,22 @@ func (r *ReadRuntime) RouteClusterSearch(ctx context.Context, plan *viewpb.Query
 		metrics.StreamingNodeClusterHeadScopes.WithLabelValues(nodeID, "fallback").Add(float64(fallback))
 	}
 	return pruned
+}
+
+// HasClusterIndex reports whether this collection uses Cluster Index (Scalar or Vector)
+// or carries clustered L2 segments / legacy PartitionStats, where data across segments
+// is physically grouped rather than uniformly distributed.
+func (r *ReadRuntime) HasClusterIndex() bool {
+	if r == nil {
+		return false
+	}
+	if r.schema != nil && r.schema.collection != nil && clustering.GetClusteringKeyField(r.schema.collection.Schema()) != nil {
+		return true
+	}
+	if r.clusterView != nil && (len(r.clusterView.Partitions) > 0 || len(r.clusterView.Segments) > 0) {
+		return true
+	}
+	return len(r.partitionStats) > 0
 }
 
 func (r *ReadRuntime) Schema() *schemapb.CollectionSchema { return r.schema.collection.Schema() }

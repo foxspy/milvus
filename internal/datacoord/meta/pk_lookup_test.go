@@ -111,6 +111,22 @@ func TestPKLookupClusterL2WritePolicy(t *testing.T) {
 	}}}
 	require.True(t, NewPKLookupPolicy(clusterColl).Builds(stagedClusterL2))
 
+	// Scalar Cluster Index composite-sorted L2 segments (IsSorted=false, IsSortedByNamespace=true)
+	// are sorted by [clustering_key, pk] rather than globally by pk, so DataCoord MUST still build
+	// STL_SORT PK lookup index under default auto/either policy.
+	require.NoError(t, Params.Save(key.Key, "auto"))
+	compositeClusterL2 := &SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+		ID: 14, Level: datapb.SegmentLevel_L2, NumOfRows: 100, ClusterGroupId: 501, ClusterSnapshotVersion: 1,
+		IsSorted: false, IsSortedByNamespace: true,
+	}}
+	require.True(t, NewPKLookupPolicy(clusterColl).Builds(compositeClusterL2))
+	clusterReadiness := &segmentReadiness{
+		collectionID:  1,
+		RequireSorted: true,
+		pkPolicy:      NewPKLookupPolicy(clusterColl),
+	}
+	require.False(t, clusterReadiness.PKLookupReady(compositeClusterL2), "composite-sorted cluster L2 still requires STL_SORT PK lookup index")
+
 	// Under either mode, terminal PK lookup failure surfaces PKLookupFailure == true on cluster L2
 	// so segmentChangeInspector aborts & rolls back the staged group rather than falling back to SortCompaction.
 	require.NoError(t, Params.Save(key.Key, "auto"))

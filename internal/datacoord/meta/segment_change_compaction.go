@@ -339,7 +339,7 @@ func (m *Meta) canSortGroupMemberLocked(id int64) bool {
 	seg := m.Segments.GetSegment(id)
 	return g != nil && !g.HasCluster() && g.State == model.SegmentChangeStateStaged &&
 		seg != nil && !clusterutil.HasClusterOwnership(seg) && IsFlushState(seg.GetState()) &&
-		seg.GetIsInvisible() && !seg.GetIsImporting() && !seg.GetIsSorted() && !isEmptySegmentChangeOutput(seg)
+		seg.GetIsInvisible() && !seg.GetIsImporting() && !seg.GetIsSorted() && !seg.GetIsSortedByNamespace() && !isEmptySegmentChangeOutput(seg)
 }
 
 func (m *Meta) GroupSortCandidates(collectionID int64) map[int64]bool {

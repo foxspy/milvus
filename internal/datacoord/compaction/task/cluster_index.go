@@ -124,6 +124,7 @@ func buildClusterShuffleCompactionPlan(
 			Field2StatslogPaths:    segInfo.GetStatslogs(),
 			Deltalogs:              segInfo.GetDeltalogs(),
 			IsSorted:               segInfo.GetIsSorted(),
+			IsSortedByNamespace:    segInfo.GetIsSortedByNamespace(),
 			StorageVersion:         segInfo.GetStorageVersion(),
 			Manifest:               segInfo.GetManifestPath(),
 			FieldLogicalSizes:      meta.SegmentFieldLogicalSizes(segInfo.SegmentInfo),

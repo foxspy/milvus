@@ -136,11 +136,26 @@ func supportsFilterOnly(serializedPlan []byte) bool {
 	return proto.Unmarshal(serializedPlan, &plan) == nil && plan.GetVectorAnns().GetPredicates().GetElementFilterExpr() == nil
 }
 
+func hasVectorClusterHints(plan *viewpb.QueryPlan) bool {
+	for _, worker := range plan.GetWorkNodes() {
+		if len(worker.GetVectorClusterHints()) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *shardViewQueryClient) optimizeSearch(ctx context.Context, plan *viewpb.QueryPlan, shardID qviews.ShardID, channelNum int32, req *internalpb.SearchRequest, info *viewpb.SearchOptimizationInfo, subIndex int, stage *twoStageSearch) (*internalpb.SearchRequest, error) {
 	if len(plan.GetWorkNodes()) == 0 || req.GetSerializedExprPlan() == nil {
 		return req, nil
 	}
 	candidate := shallowcopy.Message(req)
+	if (plan.GetLegacySearchRequest() != nil && !plan.GetLegacySearchRequest().GetIsTopkReduce()) || hasVectorClusterHints(plan) {
+		// Cluster Index collections (both Scalar and Vector) physically partition rows
+		// into non-uniform segments, so uniform TopKReduce must remain disabled across
+		// single and hybrid/streaming sub-requests.
+		candidate.IsTopkReduce = false
+	}
 	var skipTwoStage bool
 	if subIndex >= 0 || info == nil || info.GetSealedSegmentCount() == 0 {
 		if err := optimizers.SanitizeSearchRequestInternalParams(candidate); err != nil {

@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/internal/flushcommon/io"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -268,7 +269,15 @@ func (t *mixCompactionTask) mergeSplit(
 	readBasis := compactionReadBasis(t.plan)
 	budget := taskcost.NewBudget(readBasis)
 	mWriter.setWriteBudget(budget.WriteBufferBytes(1))
+	var sorter *compositeExternalSorter
+	if t.lobContext == nil && lineage == nil && importutilv2.UsesCompositeSortOrder(writerSchema) && len(t.sortByFieldIDs) == 2 {
+		sorter = newCompositeExternalSorter(writerSchema, t.sortByFieldIDs, defaultCompositeSortRunBytes)
+		defer sorter.Cleanup()
+	}
 	abort := func() {
+		if sorter != nil {
+			sorter.Cleanup()
+		}
 		if abortErr := mWriter.Abort(); abortErr != nil {
 			mlog.Warn(ctx, "failed to abort writer after merge split error",
 				mlog.Int64("planID", t.GetPlanID()), mlog.Err(abortErr))
@@ -281,7 +290,7 @@ func (t *mixCompactionTask) mergeSplit(
 			abort()
 			return nil, err
 		}
-		del, exp, err := t.writeSegment(ctx, seg, input, mWriter, pkField, writerSchema, lineage, i)
+		del, exp, err := t.writeSegment(ctx, seg, input, mWriter, sorter, pkField, writerSchema, lineage, i)
 		input.close()
 		if err != nil {
 			abort()
@@ -290,11 +299,23 @@ func (t *mixCompactionTask) mergeSplit(
 		deletedRowCount += del
 		expiredRowCount += exp
 	}
+	if sorter != nil {
+		if err := sorter.Finish(ctx, mWriter, mWriter.batchBytes); err != nil {
+			abort()
+			return nil, err
+		}
+	}
 	if err := mWriter.Close(); err != nil {
 		mlog.Warn(ctx, "compact wrong, failed to finish writer", mlog.Err(err))
 		return nil, err
 	}
 	res := mWriter.GetCompactionSegments()
+	if sorter != nil {
+		for _, seg := range res {
+			seg.IsSorted = false
+			seg.IsSortedByNamespace = true
+		}
+	}
 	lineage.finish(res)
 	if len(res) == 0 {
 		// append an empty segment
@@ -371,9 +392,15 @@ func (t *mixCompactionTask) prepareMixSegment(ctx context.Context,
 
 func (t *mixCompactionTask) writeSegment(ctx context.Context,
 	seg *datapb.CompactionSegmentBinlogs, input *mixSegmentInput,
-	mWriter *MultiSegmentWriter, pkField *schemapb.FieldSchema,
+	mWriter *MultiSegmentWriter, sorter *compositeExternalSorter, pkField *schemapb.FieldSchema,
 	writerSchema *schemapb.CollectionSchema, lineage *textSizeLineage, source int,
 ) (deletedRowCount, expiredRowCount int64, err error) {
+	writeOut := func(rec storage.Record, cb onSegmentWrite) error {
+		if sorter != nil {
+			return sorter.Write(ctx, rec)
+		}
+		return mWriter.write(rec, cb)
+	}
 	entityFilter := compaction.NewEntityFilter(input.delta, t.plan.GetCollectionTtl(), t.currentTime, seg.GetCommitTimestamp())
 
 	materializer, err := NewRecordMaterializer(writerSchema, writerSchema.GetFunctions(), input.existingFields)
@@ -495,7 +522,7 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 					if out != rec {
 						defer out.Release()
 					}
-					return mWriter.write(out, onWritten)
+					return writeOut(out, onWritten)
 				}()
 				if err != nil {
 					rb.Release()
@@ -506,7 +533,7 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 			rb.Release()
 		} else {
 			out := overwriteRecordTimestamps(r, seg.GetCommitTimestamp())
-			err := mWriter.write(out, onWritten)
+			err := writeOut(out, onWritten)
 			if out != r {
 				out.Release()
 			}

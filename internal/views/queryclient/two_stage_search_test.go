@@ -21,6 +21,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/extension"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -1178,4 +1179,47 @@ func TestHybridConcurrentFiltersAndPartialFallback(t *testing.T) {
 	require.EqualValues(t, 203, result.LegacyResults.ScannedTotalBytes)
 	response.Primary.ClientOptimizeInfo.SubSearchOptimizations = response.Primary.ClientOptimizeInfo.SubSearchOptimizations[:1]
 	require.ErrorIs(t, client.prepareSearchOptimization(ctx, response.Primary, id, 1, &stage, nil), merr.ErrServiceInternal)
+}
+
+func TestOptimizeSearchDisablesTopkReduceOnClusterIndex(t *testing.T) {
+	paramtable.Init()
+	id := qviews.ShardID{VChannel: "p_1v0", ReplicaID: 1}
+	response := twoStageResponse(t, id)
+	req := response.Primary.Plan.GetLegacySearchRequest()
+	req.SearchType = internalpb.SearchType_PURE_ANN_SEARCH_NO_FILTER
+	req.IsTopkReduce = true
+	req.SerializedExprPlan = annPlan(t, 101, &planpb.QueryInfo{Topk: 200})
+
+	var observedTopkReduce bool
+	defer mockey.Mock(optimizers.OptimizeSearchParams).To(func(ctx context.Context, r *querypb.SearchRequest, _ optimizers.QueryHook, _ int, _ bool, _ func(int64) int64, _ string) (*querypb.SearchRequest, error) {
+		observedTopkReduce = r.GetReq().GetIsTopkReduce()
+		return r, nil
+	}).Build().UnPatch()
+
+	client := newShardViewQueryClient(1, nil, &adaptiveTestService{})
+	var stage searchOptimization
+
+	// Unclustered plan keeps IsTopkReduce enabled.
+	require.NoError(t, client.prepareSearchOptimization(t.Context(), response.Primary, id, 1, &stage, nil))
+	assert.True(t, observedTopkReduce)
+
+	// StreamingNode clearing plan.LegacySearchRequest.IsTopkReduce on any Scalar/Vector
+	// Cluster Index collection also disables TopKReduce on pre-built stream requests.
+	req.IsTopkReduce = false
+	streamReq := proto.Clone(req).(*internalpb.SearchRequest)
+	streamReq.IsTopkReduce = true
+	streams := []*internalpb.SearchRequest{streamReq}
+	require.NoError(t, client.prepareSearchOptimization(t.Context(), response.Primary, id, 1, &stage, streams))
+	assert.False(t, observedTopkReduce)
+	assert.False(t, streams[0].GetIsTopkReduce())
+	assert.False(t, stage.stages[0].isTopkReduce)
+
+	// Direct VectorClusterHints on WorkNodes also disables uniform TopKReduce.
+	req.IsTopkReduce = true
+	response.Primary.Plan.WorkNodes[0].VectorClusterHints = map[int64]*clusteringpb.VectorSegmentSearchHints{
+		10: {SnapshotVersion: 1},
+	}
+	require.NoError(t, client.prepareSearchOptimization(t.Context(), response.Primary, id, 1, &stage, nil))
+	assert.False(t, observedTopkReduce)
+	assert.False(t, stage.stages[0].isTopkReduce)
 }

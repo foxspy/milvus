@@ -122,6 +122,7 @@ func canTriggerSortCompaction(segment *meta.SegmentInfo) bool {
 	return segment.GetState() == commonpb.SegmentState_Flushed &&
 		segment.GetLevel() != datapb.SegmentLevel_L0 &&
 		!segment.GetIsSorted() &&
+		!segment.GetIsSortedByNamespace() &&
 		!segment.GetIsImporting() &&
 		!segment.IsCompacting
 }
@@ -370,9 +371,15 @@ func IsMixCompactionSelectable(mt *meta.Meta, segment *meta.SegmentInfo) bool {
 	if segment.GetIsSorted() {
 		return true
 	}
+	var pk meta.PKLookupPolicy
+	if mt != nil {
+		pk = meta.NewPKLookupPolicy(mt.GetCollection(segment.GetCollectionID()))
+	}
+	if !pk.HasClusteringKey() && segment.GetIsSortedByNamespace() {
+		return true
+	}
 	if mt == nil || mt.IndexCatalog == nil {
 		return false
 	}
-	pk := meta.NewPKLookupPolicy(mt.GetCollection(segment.GetCollectionID()))
 	return pk.Builds(segment) && mt.IndexCatalog.GetPKLookupIndexReady(segment.GetCollectionID(), segment.GetID(), pk.FieldID)
 }
