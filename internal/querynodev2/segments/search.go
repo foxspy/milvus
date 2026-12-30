@@ -123,6 +123,9 @@ func searchSegmentsAttempt(ctx context.Context, mgr *Manager, segments []Segment
 	if len(segments) == 1 {
 		// Single segment fast path: skip errgroup/goroutine overhead
 		err = executeSegment(ctx, segments[0], 0)
+	} else if batchResults, handled, batchErr := tryBatchSearchLocalSegments(ctx, segments, searchReq, nodeIDStr, searchLabel); handled {
+		searchResults = batchResults
+		err = batchErr
 	} else {
 		errGroup, groupCtx := errgroup.WithContext(ctx)
 		for i, segment := range segments {
@@ -144,4 +147,95 @@ func searchSegmentsAttempt(ctx context.Context, mgr *Manager, segments []Segment
 	}
 
 	return searchResults, nil
+}
+
+// CanBatchNativeSearch reports whether seg is a local or pinned read-state sealed
+// segment whose native CSegment handle can be dispatched via segcore.SearchSegments.
+func CanBatchNativeSearch(seg Segment) bool {
+	switch seg.(type) {
+	case *LocalSegment, *sealedReadState:
+		return true
+	default:
+		return false
+	}
+}
+
+func pinNativeSearchSegment(seg Segment) (*LocalSegment, segcoreutil.CSegment, bool, error) {
+	switch s := seg.(type) {
+	case *LocalSegment:
+		cSeg, err := s.PinForSearch()
+		return s, cSeg, true, err
+	case *sealedReadState:
+		if _, err := s.parent.PinForSearch(); err != nil {
+			return nil, nil, true, err
+		}
+		return s.parent, s.native, true, nil
+	default:
+		return nil, nil, false, nil
+	}
+}
+
+func tryBatchSearchLocalSegments(
+	ctx context.Context,
+	segs []Segment,
+	searchReq *SearchRequest,
+	nodeIDStr string,
+	searchLabel string,
+) ([]*SearchResult, bool, error) {
+	if searchReq.HasClusterHints() {
+		return nil, false, nil
+	}
+	if ctx.Err() != nil {
+		return nil, true, ctx.Err()
+	}
+	for _, seg := range segs {
+		if !CanBatchNativeSearch(seg) {
+			return nil, false, nil
+		}
+	}
+
+	localSegs := make([]*LocalSegment, len(segs))
+	cSegs := make([]segcoreutil.CSegment, 0, len(segs))
+	pinned := 0
+	defer func() {
+		for i := 0; i < pinned; i++ {
+			localSegs[i].UnpinForSearch()
+		}
+	}()
+	for i, seg := range segs {
+		ls, cSeg, ok, err := pinNativeSearchSegment(seg)
+		if !ok {
+			return nil, false, nil
+		}
+		if err != nil {
+			return nil, true, err
+		}
+		localSegs[i] = ls
+		cSegs = append(cSegs, cSeg)
+		pinned++
+	}
+
+	accessRecords := make([]metricsutil.SearchSegmentAccessRecord, len(localSegs))
+	for i, seg := range segs {
+		accessRecords[i] = metricsutil.NewSearchSegmentAccessRecord(getSegmentMetricLabel(seg))
+	}
+
+	tr := timerecord.NewTimeRecorder("batchSearchOnSegments")
+	results, err := segcoreutil.SearchSegments(ctx, cSegs, searchReq)
+	elapsed := float64(tr.ElapseSpan().Microseconds()) / 1000.0
+
+	for i := range accessRecords {
+		accessRecords[i].Finish(err)
+	}
+	if err != nil {
+		return nil, true, err
+	}
+
+	nq := float64(searchReq.GetNumOfQuery())
+	for range localSegs {
+		metrics.QueryNodeSQSegmentLatencyInCore.WithLabelValues(nodeIDStr, metrics.SearchLabel).Observe(elapsed)
+		metrics.QueryNodeSQSegmentLatency.WithLabelValues(nodeIDStr, metrics.SearchLabel, searchLabel).Observe(elapsed)
+		metrics.QueryNodeSegmentSearchLatencyPerVector.WithLabelValues(nodeIDStr, metrics.SearchLabel, searchLabel).Observe(elapsed / nq)
+	}
+	return results, true, nil
 }

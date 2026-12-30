@@ -766,6 +766,26 @@ DeleteSearchResult(CSearchResult search_result) {
     delete res;
 }
 
+void
+DeleteSearchResults(CSearchResult* search_results, int64_t num_results) {
+    SCOPE_CGO_CALL_METRIC();
+
+    if (search_results == nullptr || num_results <= 0) {
+        return;
+    }
+    for (int64_t i = 0; i < num_results; ++i) {
+        delete static_cast<milvus::SearchResult*>(search_results[i]);
+    }
+}
+
+void
+FreeSearchResultBatch(CSearchResultBatch* batch) {
+    if (batch != nullptr) {
+        delete[] batch->results;
+        delete batch;
+    }
+}
+
 int64_t
 GetSearchResultValidCount(CSearchResult search_result) {
     auto res = static_cast<milvus::SearchResult*>(search_result);
@@ -890,6 +910,93 @@ AsyncSearch(CTraceContext c_trace,
                                        0);
 }
 
+namespace {
+
+std::unique_ptr<milvus::SearchResult>
+ExecuteSingleSegmentSearchWithSnapshot(
+    const milvus::tracer::TraceContextCopy& parent,
+    milvus::segcore::SegmentInterface* segment,
+    const milvus::query::Plan* plan,
+    const milvus::query::PlaceholderGroup* phg_ptr,
+    uint64_t timestamp,
+    int32_t consistency_level,
+    uint64_t collection_ttl,
+    uint64_t entity_ttl_physical_time_us,
+    bool filter_only,
+    bool enable_expr_cache,
+    const std::shared_ptr<const milvus::ClusterSearchHints>& cluster_hints,
+    folly::CancellationToken cancel_token) {
+    milvus::tracer::StorageTrace trace("SegCoreSearch", parent);
+    AssertInfo(phg_ptr != nullptr && !phg_ptr->empty(),
+               "search requires non-empty placeholder group");
+    const int64_t num_queries = milvus::query::GetNumOfQueries(phg_ptr);
+    auto target_vector_field_id = plan->plan_node_->search_info_.field_id_;
+
+    milvus::monitor::QueryStageTimer prepare_timer(
+        milvus::monitor::QueryStage::SearchPrepare);
+    milvus::OpContext op_ctx(cancel_token);
+    op_ctx.runtime_load_priority = milvus::LoadSchedulingPriority::Urgent;
+    segment->LazyCheckSchema(plan->schema_, &op_ctx);
+    auto internal_segment =
+        static_cast<milvus::segcore::SegmentInternalInterface*>(segment);
+    std::vector<milvus::FieldId> skipped_manifest_fields;
+    if (filter_only) {
+        skipped_manifest_fields.push_back(target_vector_field_id);
+        for (auto field_id : plan->target_entries_) {
+            skipped_manifest_fields.push_back(field_id);
+        }
+    }
+    auto [read_lease, snapshot] =
+        AcquireSegmentRead(internal_segment,
+                           cancel_token,
+                           plan->schema_,
+                           plan->access_entries_,
+                           skipped_manifest_fields);
+    prepare_timer.End();
+    std::unique_ptr<milvus::SearchResult> search_result;
+    if (!filter_only &&
+        !internal_segment->FieldAccessible(target_vector_field_id, snapshot)) {
+        search_result = std::make_unique<milvus::SearchResult>();
+        search_result->total_nq_ = num_queries;
+        search_result->unity_topK_ = 0;
+        search_result->total_data_cnt_ = 0;
+        search_result->segment_ = internal_segment;
+        search_result->read_snapshot_ = snapshot;
+    } else {
+        milvus::monitor::QueryStageTimer search_timer(
+            milvus::monitor::QueryStage::SearchExecute);
+        // Knowhere treats non-null IDs as present, even the zero IDs
+        // used by StorageTrace to mask an inherited parent.
+        const auto* trace_ctx = parent.HasValue() ? &trace.Context() : nullptr;
+        search_result = internal_segment->SearchWithSnapshot(
+            snapshot,
+            plan,
+            phg_ptr,
+            timestamp,
+            cancel_token,
+            consistency_level,
+            collection_ttl,
+            entity_ttl_physical_time_us,
+            filter_only,
+            enable_expr_cache,
+            trace.Span(),
+            trace_ctx,
+            cluster_hints);
+    }
+    search_result->read_lease_ = std::move(read_lease);
+    if (!filter_only &&
+        !milvus::PositivelyRelated(
+            plan->plan_node_->search_info_.metric_type_)) {
+        for (auto& dis : search_result->distances_) {
+            dis *= -1;
+        }
+    }
+
+    return search_result;
+}
+
+}  // namespace
+
 CFuture*  // Future<milvus::SearchResult*>
 AsyncSearchWithClusterHints(CTraceContext c_trace,
                             CSegmentInterface c_segment,
@@ -943,77 +1050,20 @@ AsyncSearchWithClusterHints(CTraceContext c_trace,
          filter_only,
          enable_expr_cache,
          cluster_hints](folly::CancellationToken cancel_token) {
-            milvus::tracer::StorageTrace trace("SegCoreSearch", parent);
-            AssertInfo(phg_ptr != nullptr && !phg_ptr->empty(),
-                       "search requires non-empty placeholder group");
-            const int64_t num_queries = milvus::query::GetNumOfQueries(phg_ptr);
-            auto target_vector_field_id =
-                plan->plan_node_->search_info_.field_id_;
-
-            milvus::monitor::QueryStageTimer prepare_timer(
-                milvus::monitor::QueryStage::SearchPrepare);
-            milvus::OpContext op_ctx(cancel_token);
-            op_ctx.runtime_load_priority =
-                milvus::LoadSchedulingPriority::Urgent;
-            segment->LazyCheckSchema(plan->schema_, &op_ctx);
-            auto internal_segment =
-                static_cast<milvus::segcore::SegmentInternalInterface*>(
-                    segment);
-            std::vector<milvus::FieldId> skipped_manifest_fields;
-            if (filter_only) {
-                skipped_manifest_fields.push_back(target_vector_field_id);
-                for (auto field_id : plan->target_entries_) {
-                    skipped_manifest_fields.push_back(field_id);
-                }
-            }
-            auto [read_lease, snapshot] =
-                AcquireSegmentRead(internal_segment,
-                                   cancel_token,
-                                   plan->schema_,
-                                   plan->access_entries_,
-                                   skipped_manifest_fields);
-            prepare_timer.End();
-            std::unique_ptr<milvus::SearchResult> search_result;
-            if (!filter_only && !internal_segment->FieldAccessible(
-                                    target_vector_field_id, snapshot)) {
-                search_result = std::make_unique<milvus::SearchResult>();
-                search_result->total_nq_ = num_queries;
-                search_result->unity_topK_ = 0;
-                search_result->total_data_cnt_ = 0;
-                search_result->segment_ = internal_segment;
-                search_result->read_snapshot_ = snapshot;
-            } else {
-                milvus::monitor::QueryStageTimer search_timer(
-                    milvus::monitor::QueryStage::SearchExecute);
-                // Knowhere treats non-null IDs as present, even the zero IDs
-                // used by StorageTrace to mask an inherited parent.
-                const auto* trace_ctx =
-                    parent.HasValue() ? &trace.Context() : nullptr;
-                search_result = internal_segment->SearchWithSnapshot(
-                    snapshot,
-                    plan,
-                    phg_ptr,
-                    timestamp,
-                    cancel_token,
-                    consistency_level,
-                    collection_ttl,
-                    entity_ttl_physical_time_us,
-                    filter_only,
-                    enable_expr_cache,
-                    trace.Span(),
-                    trace_ctx,
-                    cluster_hints);
-            }
-            search_result->read_lease_ = std::move(read_lease);
-            if (!filter_only &&
-                !milvus::PositivelyRelated(
-                    plan->plan_node_->search_info_.metric_type_)) {
-                for (auto& dis : search_result->distances_) {
-                    dis *= -1;
-                }
-            }
-
-            return search_result.release();
+            return ExecuteSingleSegmentSearchWithSnapshot(
+                       parent,
+                       segment,
+                       plan,
+                       phg_ptr,
+                       timestamp,
+                       consistency_level,
+                       collection_ttl,
+                       entity_ttl_physical_time_us,
+                       filter_only,
+                       enable_expr_cache,
+                       cluster_hints,
+                       cancel_token)
+                .release();
         });
 
     return static_cast<CFuture*>(static_cast<void*>(
@@ -1021,6 +1071,82 @@ AsyncSearchWithClusterHints(CTraceContext c_trace,
 } catch (...) {
     // CopyClusterSearchHints is noexcept; only Future::async allocation can throw here,
     // and Go's cgo.Async maps a nullptr CFuture directly to CodeMemAllocateFailed.
+    return nullptr;
+}
+
+CFuture*  // Future<CSearchResultBatch>
+AsyncSearchSegments(CTraceContext c_trace,
+                    const CSegmentInterface* c_segments,
+                    int64_t num_segments,
+                    CSearchPlan c_plan,
+                    CPlaceholderGroup c_placeholder_group,
+                    uint64_t timestamp,
+                    int32_t consistency_level,
+                    uint64_t collection_ttl,
+                    uint64_t entity_ttl_physical_time_us,
+                    bool filter_only,
+                    bool enable_expr_cache) try {
+    AssertInfo(c_segments != nullptr && num_segments > 0,
+               "AsyncSearchSegments requires non-empty segments");
+    const size_t n = static_cast<size_t>(num_segments);
+    auto segments =
+        std::make_shared<std::vector<milvus::segcore::SegmentInterface*>>(n);
+    for (size_t i = 0; i < n; ++i) {
+        (*segments)[i] =
+            static_cast<milvus::segcore::SegmentInterface*>(c_segments[i]);
+    }
+    auto results =
+        std::make_shared<std::vector<std::unique_ptr<milvus::SearchResult>>>(n);
+    auto plan = static_cast<const milvus::query::Plan*>(c_plan);
+    auto phg_ptr = reinterpret_cast<const milvus::query::PlaceholderGroup*>(
+        c_placeholder_group);
+    auto parent = milvus::tracer::CopyTraceContext(c_trace);
+    std::shared_ptr<const milvus::ClusterSearchHints> no_hints;
+
+    auto future = milvus::futures::Future<CSearchResultBatch>::asyncBatch(
+        milvus::futures::getSearchCPUExecutor(),
+        milvus::futures::ExecutePriority::HIGH,
+        n,
+        [parent,
+         segments,
+         results,
+         plan,
+         phg_ptr,
+         timestamp,
+         consistency_level,
+         collection_ttl,
+         entity_ttl_physical_time_us,
+         filter_only,
+         enable_expr_cache,
+         no_hints](size_t idx, folly::CancellationToken cancel_token) {
+            (*results)[idx] = ExecuteSingleSegmentSearchWithSnapshot(
+                parent,
+                (*segments)[idx],
+                plan,
+                phg_ptr,
+                timestamp,
+                consistency_level,
+                collection_ttl,
+                entity_ttl_physical_time_us,
+                filter_only,
+                enable_expr_cache,
+                no_hints,
+                cancel_token);
+        },
+        [results, n]() -> CSearchResultBatch* {
+            auto batch = std::make_unique<CSearchResultBatch>();
+            auto arr = std::make_unique<CSearchResult[]>(n);
+            for (size_t i = 0; i < n; ++i) {
+                arr[i] = (*results)[i].release();
+            }
+            batch->results = arr.release();
+            batch->count = static_cast<int64_t>(n);
+            return batch.release();
+        });
+
+    return static_cast<CFuture*>(static_cast<void*>(
+        static_cast<milvus::futures::IFuture*>(future.release())));
+} catch (...) {
     return nullptr;
 }
 

@@ -49,6 +49,11 @@ func flattenClusterSearchHints(h *clusteringpb.VectorSegmentSearchHints, nq int6
 	}
 }
 
+// HasClusterHints reports whether per-segment vector cluster search hints are attached.
+func (req *SearchRequest) HasClusterHints() bool {
+	return req != nil && len(req.clusterHints) > 0
+}
+
 // ForClusterScope returns a borrowed request copy when this segment cannot use
 // its optional hints. Other parallel segment searches keep their own hints.
 func (req *SearchRequest) ForClusterScope(segment, groupID, rows int64) *SearchRequest {

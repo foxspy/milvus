@@ -60,6 +60,10 @@ func (p *PreparedViewSearch) CollectHitLocations() {
 
 func (p *PreparedViewSearch) Release() { p.request.Delete() }
 
+func (p *PreparedViewSearch) HasClusterHints() bool {
+	return p != nil && p.request.HasClusterHints()
+}
+
 func (p *PreparedViewSearch) attachReadUsage() {
 	for i, usage := range p.memberReadUsage {
 		p.search.subTaskAt(i).result.SearchReadUsage = usage
@@ -147,7 +151,15 @@ func (p *ViewSearchPart) Release() {
 	p.releaseFrame()
 	if p.result != nil {
 		p.result.Release()
+		p.result = nil
 	}
+}
+
+func (p *ViewSearchPart) TakeResult() *segments.SearchResult {
+	p.releaseFrame()
+	res := p.result
+	p.result = nil
+	return res
 }
 
 func (l0 *preparedL0Rerank) readFieldIDs() []int64 {
@@ -251,6 +263,24 @@ func (p *ViewSearchPart) Scan(ctx context.Context, prepared *PreparedViewSearch,
 	}
 	p.result = results[0]
 	return p.finishScan(ctx, deferExport)
+}
+
+func ScanBatchViewSegments(ctx context.Context, prepared *PreparedViewSearch, parts []*ViewSearchPart, selected []segments.Segment, deferExport bool) error {
+	results, err := segments.SearchSelectedSegments(ctx, prepared.request, selected)
+	if err != nil {
+		return err
+	}
+	for i, part := range parts {
+		part.segment = selected[i]
+		part.PreparedViewSearch = prepared
+		part.result = results[i]
+	}
+	for _, part := range parts {
+		if err := part.finishScan(ctx, deferExport); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (p *ViewSearchPart) finishScan(ctx context.Context, deferExport bool) error {

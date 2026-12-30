@@ -41,6 +41,8 @@ func (h *SQHandle) Poll(task *physicalTask) (*physicalTask, PollResult) {
 		if len(task.members) == 1 {
 			e := task.members[0]
 			err = e.request.visit(task.ctx, e.index)
+		} else if task.sameRequestSegmentBatch {
+			err = scanBatchSegments(task.ctx, task.members)
 		} else {
 			memberErrors, err = scanMergedSegment(task.ctx, task.members)
 		}

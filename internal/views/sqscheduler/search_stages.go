@@ -32,8 +32,24 @@ func (b *searchState) release() {
 	if b.hits != nil {
 		b.hits.Release()
 	}
-	for _, part := range b.parts {
-		part.Release()
+	if len(b.parts) > 1 {
+		var stackBuf [8]*segments.SearchResult
+		var raw []*segments.SearchResult
+		if len(b.parts) <= len(stackBuf) {
+			raw = stackBuf[:0]
+		} else {
+			raw = make([]*segments.SearchResult, 0, len(b.parts))
+		}
+		for _, part := range b.parts {
+			if r := part.TakeResult(); r != nil {
+				raw = append(raw, r)
+			}
+		}
+		segments.DeleteSearchResults(raw)
+	} else {
+		for _, part := range b.parts {
+			part.Release()
+		}
 	}
 	b.prepared.Release()
 	b.reads.Release()
@@ -103,6 +119,25 @@ func scanMergedSegment(ctx context.Context, members []*stageTask) ([]error, erro
 	}
 	head := members[0]
 	return execution.ScanMergedViewSegment(ctx, head.request.search.reads.Segments[head.index].Segment, inputs)
+}
+
+func canBatchSameRequestSegment(r *stageRequest, index int) bool {
+	if r.gpu || r.search == nil || r.search.state == nil || r.search.state.prepared.HasClusterHints() {
+		return false
+	}
+	return segments.CanBatchNativeSearch(r.search.reads.Segments[index].Segment)
+}
+
+func scanBatchSegments(ctx context.Context, members []*stageTask) error {
+	scan := members[0].request.search
+	b := scan.state
+	parts := make([]*execution.ViewSearchPart, len(members))
+	selected := make([]segments.Segment, len(members))
+	for i, e := range members {
+		parts[i] = b.parts[e.index]
+		selected[i] = scan.reads.Segments[e.index].Segment
+	}
+	return execution.ScanBatchViewSegments(ctx, b.prepared, parts, selected, scan.deferRefine)
 }
 
 func (b *searchState) phase(name string, count int, visit func(context.Context, int) error, next func() *stageRequest) *stageRequest {

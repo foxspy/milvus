@@ -44,10 +44,11 @@ type SQScheduler struct {
 // A physical task claims one segment from each logical member. Each member
 // keeps its own pinned inputs until its last active task returns.
 type physicalTask struct {
-	members []*stageTask
-	ctx     context.Context
-	cancel  context.CancelCauseFunc
-	live    int // members still interested, under scheduler.mu
+	members                 []*stageTask
+	ctx                     context.Context
+	cancel                  context.CancelCauseFunc
+	live                    int // members still interested, under scheduler.mu
+	sameRequestSegmentBatch bool
 }
 
 func NewSQScheduler(serverID int64, observers *metrics.SQSchedulerMetrics) *SQScheduler {
@@ -207,8 +208,22 @@ func (s *SQScheduler) reserveLocked(head *stageTask) *physicalTask {
 		s.metrics.SearchGroupSize.WithLabelValues(s.nodeLabel()).Observe(float64(len(members)))
 		s.metrics.SearchGroupNQ.WithLabelValues(s.nodeLabel()).Observe(float64(nq))
 	}
-	task := &physicalTask{members: members, ctx: r.owner.ctx, live: len(members)}
-	if len(members) > 1 {
+	sameRequestBatch := false
+	if len(members) == 1 && len(r.entries) > 1 && canBatchSameRequestSegment(r, head.index) {
+		for _, sibling := range r.entries {
+			if sibling != head && sibling.queued && canBatchSameRequestSegment(r, sibling.index) {
+				members = append(members, sibling)
+			}
+		}
+		sameRequestBatch = len(members) > 1
+	}
+	task := &physicalTask{
+		members:                 members,
+		ctx:                     r.owner.ctx,
+		live:                    len(members),
+		sameRequestSegmentBatch: sameRequestBatch,
+	}
+	if len(members) > 1 && !sameRequestBatch {
 		task.ctx, task.cancel = context.WithCancelCause(context.WithoutCancel(r.ctx))
 	}
 	s.slots.acquire(r.gpu)
