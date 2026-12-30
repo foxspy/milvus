@@ -85,6 +85,21 @@ func groupWritesMemberCommitTS(g *model.SegmentChangeGroup) bool {
 	return GroupUsesPublishCommitTS(g.Source) && !g.PreserveMemberTimestamps
 }
 
+func samePublishedGroupIdentity(current, supplied *model.SegmentChangeGroup) bool {
+	if current == nil || supplied == nil {
+		return false
+	}
+	return current.GroupID == supplied.GroupID &&
+		current.CollectionID == supplied.CollectionID &&
+		current.PartitionID == supplied.PartitionID &&
+		current.VChannel == supplied.VChannel &&
+		current.Source == supplied.Source &&
+		current.SourceJobID == supplied.SourceJobID &&
+		matchesProducerClusterGroup(current, supplied) &&
+		segmentIDSetEqual(current.NewSegmentIDs, supplied.NewSegmentIDs) &&
+		segmentIDSetEqual(current.SupersededSegmentIDs, supplied.SupersededSegmentIDs)
+}
+
 // publishGroup atomically publishes a READY group (design §5.4): one catalog
 // txn commits the members visible, retires the superseded parents (Dropped),
 // advances the group to COMMITTED, and — on dataview-enabled DataCoords —
@@ -112,6 +127,17 @@ func (m *Meta) PublishGroup(ctx context.Context, g *model.SegmentChangeGroup, al
 	if g == nil {
 		return merr.WrapErrServiceInternalMsg("cannot publish a nil segment change group")
 	}
+	if g.HasCluster() && m.DataViewManager == nil {
+		return merr.WrapErrServiceNotReadyMsg("cluster publication requires a DataView")
+	}
+	if g.State == model.SegmentChangeStateReady || g.State == model.SegmentChangeStateCommitted {
+		if current := m.GetSegmentChangeGroup(ctx, 0, g.GroupID); current != nil && current.State == model.SegmentChangeStateCommitted {
+			if !samePublishedGroupIdentity(current, g) {
+				return merr.WrapErrDataIntegrityMsg("segment change group %d already committed with conflicting identity", g.GroupID)
+			}
+			return nil
+		}
+	}
 	if g.State != model.SegmentChangeStateReady {
 		return merr.WrapErrServiceInternalMsg(
 			"segment change group %d cannot be published in state %s (requires READY)", g.GroupID, g.State)
@@ -125,7 +151,7 @@ func (m *Meta) PublishGroup(ctx context.Context, g *model.SegmentChangeGroup, al
 			return merr.WrapErrServiceUnavailableMsg("segment change group %d is waiting for subgroup %d", g.GroupID, g.PreviousGroupID)
 		}
 	}
-	if g.Source == model.SegmentChangeSourceMixCompaction || g.Source == model.SegmentChangeSourceSortCompaction || g.Source == model.SegmentChangeSourceClustering || g.Source == model.SegmentChangeSourceBumpSchema {
+	if g.Source == model.SegmentChangeSourceMixCompaction || g.Source == model.SegmentChangeSourceSortCompaction || g.Source == model.SegmentChangeSourceClustering || g.Source == model.SegmentChangeSourceClusterShuffle || g.Source == model.SegmentChangeSourceBumpSchema {
 		if m.IsCollectionCompactionBlocked(g.CollectionID) {
 			return merr.WrapErrServiceUnavailableMsg("segment change group %d is waiting for collection snapshot protection", g.GroupID)
 		}
@@ -159,18 +185,19 @@ func (m *Meta) PublishGroup(ctx context.Context, g *model.SegmentChangeGroup, al
 	}
 	defer locks.UnlockMany(segmentIDs)
 
-	// R5: re-validate readiness at publish time (design §5.4.1 / §5.5). The
-	// inspector may have marked the group READY up to a tick ago; in the window
-	// a member's index state can regress (rebuild retry / index DDL) or a
-	// schema bump can land, and publishing would expose an indexed-out or
-	// schema-behind member while its superseded parents are retired — data
-	// temporarily vanishing from queries. A failed re-check returns an error
-	// and the caller regresses the group to STAGED for re-evaluation.
+	// R5: re-validate readiness at publish time (design §5.4.1 / §5.5). Capture
+	// the collection schema and index completion AFTER acquiring the manifest
+	// locks so neither can go stale while PublishGroup waits for them, and
+	// BEFORE taking groupMu or any segment writer lock so PublishGroup never
+	// calls into IndexMeta while holding lower-tier locks (global lock order is
+	// segment manifest locks -> IndexMeta.RWMutex -> segment writer locks ->
+	// groupMu; see CommitSegmentManifest and segment_locks.go).
 	coll := m.GetCollection(g.CollectionID)
 	readiness := m.PrepareReadiness(coll)
 	if readiness == nil {
 		return merr.WrapErrServiceInternalMsg("segment change group %d collection or schema is unavailable at publish", g.GroupID)
 	}
+	readiness.SnapshotIndexedSegments(segmentIDs)
 
 	// Phase 2: read and validate the members under groupMu.RLock and build the
 	// loadable projection. The read lock is released before the DataView lock is
@@ -178,6 +205,14 @@ func (m *Meta) PublishGroup(ctx context.Context, g *model.SegmentChangeGroup, al
 	// the stagedSegmentToGroup reverse index (F4: the change_group_id field is
 	// not yet on SegmentInfo).
 	m.groupMu.RLock()
+	if current := m.segmentChangeGroups[g.GroupID]; current != nil && current.State == model.SegmentChangeStateCommitted {
+		same := samePublishedGroupIdentity(current, g)
+		m.groupMu.RUnlock()
+		if !same {
+			return merr.WrapErrDataIntegrityMsg("segment change group %d already committed with conflicting identity", g.GroupID)
+		}
+		return nil
+	}
 	loadable := make([]dataview.LoadableSegment, 0, len(g.NewSegmentIDs))
 	retired := append([]int64(nil), g.SupersededSegmentIDs...)
 	for _, id := range g.NewSegmentIDs {
@@ -308,7 +343,7 @@ func (m *Meta) commitSegmentChangeGroupInternal(ctx context.Context, g *model.Se
 	}
 	for _, id := range g.SupersededSegmentIDs {
 		operators = append(operators, UpdateStatusOperator(id, commonpb.SegmentState_Dropped))
-		if g.Source == model.SegmentChangeSourceMixCompaction || g.Source == model.SegmentChangeSourceSortCompaction || g.Source == model.SegmentChangeSourceClustering || g.Source == model.SegmentChangeSourceBumpSchema {
+		if g.Source == model.SegmentChangeSourceMixCompaction || g.Source == model.SegmentChangeSourceSortCompaction || g.Source == model.SegmentChangeSourceClustering || g.Source == model.SegmentChangeSourceClusterShuffle || g.Source == model.SegmentChangeSourceBumpSchema {
 			operators = append(operators, UpdateCompactedOperator(id))
 		}
 	}

@@ -119,7 +119,7 @@ func (policy *SingleCompactionPolicy) TriggerSegmentSortCompaction(
 	if !segment.GetIsInvisible() && !segment.GetIsImporting() && HasPendingSnapshot(segment.GetCollectionID()) {
 		return nil
 	}
-	if policy.Meta.SegmentChangeCompactionExclusions(segment.GetCollectionID()).Contain(segmentID) && !policy.Meta.GroupSortCandidates(segment.GetCollectionID())[segmentID] {
+	if policy.Meta.IsSegmentChangeCompactionExcluded(segment.GetCollectionID(), segmentID) && !policy.Meta.GroupSortCandidates(segment.GetCollectionID())[segmentID] {
 		return nil
 	}
 

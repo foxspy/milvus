@@ -30,12 +30,14 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/coordinator/snmanager"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
+	"github.com/milvus-io/milvus/internal/datacoord/analyze"
 	"github.com/milvus-io/milvus/internal/datacoord/broker"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
@@ -64,6 +66,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -3756,4 +3759,102 @@ func TestServer_CreateIndex_Stage1EdgeCases(t *testing.T) {
 			assert.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrParameterInvalid, tc.indexType)
 		}
 	})
+}
+
+func TestValidateClusteringSnapshotIndexCompatibilityGuards(t *testing.T) {
+	ctx := context.Background()
+	memKV := meta.NewMetaMemoryKV()
+	cat := datacoord.NewCatalog(memKV, "")
+	am, err := analyze.NewAnalyzeMeta(ctx, cat)
+	require.NoError(t, err)
+
+	mt := meta.NewEmptyTestMeta()
+	s := &Server{
+		meta:        mt,
+		domainMetas: domainMetas{analyzeMeta: am},
+	}
+
+	ckField := &schemapb.FieldSchema{
+		FieldID:         101,
+		Name:            "vec_ck",
+		DataType:        schemapb.DataType_FloatVector,
+		IsClusteringKey: true,
+		TypeParams:      []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "4"}},
+	}
+	coll := &meta.CollectionInfo{
+		ID: 500,
+		Schema: &schemapb.CollectionSchema{
+			Name:   "ck_coll",
+			Fields: []*schemapb.FieldSchema{ckField},
+		},
+	}
+
+	// 1. Fresh clustering key collection BEFORE V=1 snapshot must immediately reject exact KNN FLAT index.
+	err = s.validateClusteringSnapshotIndexCompatibility(ctx, coll, ckField, true, false, false, []*commonpb.KeyValuePair{
+		{Key: common.IndexTypeKey, Value: "FLAT"},
+		{Key: common.MetricTypeKey, Value: "L2"},
+	})
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.Contains(t, err.Error(), "exact KNN indexes are not supported")
+
+	// 2. Fresh clustering key collection BEFORE V=1 snapshot must reject AUTOINDEX without explicit metric_type.
+	err = s.validateClusteringSnapshotIndexCompatibility(ctx, coll, ckField, true, true, false, []*commonpb.KeyValuePair{
+		{Key: common.IndexTypeKey, Value: "HNSW"},
+		{Key: common.MetricTypeKey, Value: "COSINE"},
+	})
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.Contains(t, err.Error(), "metric_type must be explicitly specified")
+
+	// 3. AUTOINDEX WITH explicit user metric_type is accepted before V=1.
+	err = s.validateClusteringSnapshotIndexCompatibility(ctx, coll, ckField, true, true, true, []*commonpb.KeyValuePair{
+		{Key: common.IndexTypeKey, Value: "HNSW"},
+		{Key: common.MetricTypeKey, Value: "COSINE"},
+	})
+	require.NoError(t, err)
+
+	// 3b. Unsupported metric_type wraps the underlying NormalizeMetricType error chain cleanly.
+	err = s.validateClusteringSnapshotIndexCompatibility(ctx, coll, ckField, true, false, false, []*commonpb.KeyValuePair{
+		{Key: common.IndexTypeKey, Value: "HNSW"},
+		{Key: common.MetricTypeKey, Value: "HAMMING"},
+	})
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.NotNil(t, errors.Unwrap(err))
+	require.Contains(t, err.Error(), "unsupported metric_type HAMMING")
+
+	// 4. In-flight ClusterStatsInit task locks metric_type even after soft-deleted index was GC'd (via AnalyzeMeta lockedMetric),
+	//    and even on a legacy implicit clustering key schema where IsClusteringKey == false!
+	scope := &clusteringpb.ClusterScope{CollectionId: 500, PartitionId: 10, Channel: "ch0", FieldId: 101}
+	require.NoError(t, am.AddAnalyzeTask(&indexpb.AnalyzeTask{
+		TaskID:            7701,
+		CollectionID:      500,
+		PartitionID:       10,
+		FieldID:           101,
+		FieldType:         schemapb.DataType_FloatVector,
+		Version:           1,
+		State:             indexpb.JobState_JobStateInProgress,
+		Scope:             scope,
+		CandidateSnapshot: &clusteringpb.ClusterSnapshotRef{Scope: scope, Version: 1, Path: "files/cluster_stats/500/10/ch0/101/7701/1/att0"},
+	}))
+	am.SetTaskLockedMetric(7701, "COSINE")
+
+	legacyField := proto.Clone(ckField).(*schemapb.FieldSchema)
+	legacyField.IsClusteringKey = false
+	legacyColl := &meta.CollectionInfo{
+		ID: 500,
+		Schema: &schemapb.CollectionSchema{
+			Name:   "legacy_coll",
+			Fields: []*schemapb.FieldSchema{legacyField},
+		},
+	}
+	err = s.validateClusteringSnapshotIndexCompatibility(ctx, legacyColl, legacyField, true, false, false, []*commonpb.KeyValuePair{
+		{Key: common.IndexTypeKey, Value: "HNSW"},
+		{Key: common.MetricTypeKey, Value: "L2"},
+	})
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.Contains(t, err.Error(), "from COSINE to L2")
+
+	// 5. ValidateEnableClusteringKey rejects enabling is_clustering_key on another field (102) while 101 has active init/snapshot.
+	err = s.ValidateEnableClusteringKey(ctx, 500, 102)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.Contains(t, err.Error(), "fieldID 101")
 }

@@ -856,6 +856,40 @@ func (m *IndexMeta) GetIndexesForCollection(collID UniqueID, indexName string) [
 	return indexInfos
 }
 
+// GetLatestFieldIndexIncludingDeleted returns the most recent index record on
+// (collID, fieldID), preferring live indexes and falling back to the latest
+// soft-deleted index record before GC removes it.
+func (m *IndexMeta) GetLatestFieldIndexIncludingDeleted(collID, fieldID UniqueID) *model.Index {
+	if m == nil {
+		return nil
+	}
+	m.fieldIndexLock.RLock()
+	defer m.fieldIndexLock.RUnlock()
+
+	var latestLive *model.Index
+	var latestDeleted *model.Index
+	for _, idx := range m.Indexes[collID] {
+		if idx == nil || idx.FieldID != fieldID {
+			continue
+		}
+		if !idx.IsDeleted {
+			if latestLive == nil || idx.IndexID > latestLive.IndexID {
+				c := *idx
+				latestLive = &c
+			}
+			continue
+		}
+		if latestDeleted == nil || idx.IndexID > latestDeleted.IndexID {
+			c := *idx
+			latestDeleted = &c
+		}
+	}
+	if latestLive != nil {
+		return latestLive
+	}
+	return latestDeleted
+}
+
 // SetCollectionSchemaGetter binds the collection schema cache before index recovery.
 // The getter must be local and must not fetch collection metadata over RPC.
 func (m *IndexMeta) SetCollectionSchemaGetter(getter func(UniqueID) *schemapb.CollectionSchema) {
@@ -1176,6 +1210,50 @@ func (m *IndexMeta) GetQueryViewIndexSnapshot(collectionID UniqueID, segmentIDs 
 		}
 	}
 	return indexes, segmentIndexes
+}
+
+// GetClusterRoutingIndexSnapshot snapshots all collection index definitions
+// (including logically deleted definitions still retained by active QueryViews)
+// and all non-deleted segment index tasks for Phase-1 cluster routing resolution.
+func (m *IndexMeta) GetClusterRoutingIndexSnapshot(collectionID UniqueID, segmentIDs []UniqueID) (map[int64]*model.Index, map[int64]map[UniqueID]*model.SegmentIndex) {
+	m.fieldIndexLock.RLock()
+	defer m.fieldIndexLock.RUnlock()
+
+	var defs map[int64]*model.Index
+	if collIndexes := m.Indexes[collectionID]; len(collIndexes) > 0 {
+		defs = make(map[int64]*model.Index, len(collIndexes)+1)
+		for id, idx := range collIndexes {
+			if idx != nil {
+				defs[id] = model.CloneIndex(idx)
+			}
+		}
+	}
+	if pk := m.pkLookupDefinition(collectionID); pk != nil {
+		if defs == nil {
+			defs = make(map[int64]*model.Index, 1)
+		}
+		defs[pk.IndexID] = pk
+	}
+	segTasks := make(map[int64]map[UniqueID]*model.SegmentIndex, len(segmentIDs))
+	if m.SegmentIndexes != nil {
+		locks := m.getSegmentIndexMapLocks()
+		for _, segmentID := range segmentIDs {
+			locks.Lock(segmentID)
+			if tasks, ok := m.SegmentIndexes.Get(segmentID); ok && tasks != nil && tasks.Len() > 0 {
+				perSeg := make(map[UniqueID]*model.SegmentIndex, tasks.Len())
+				for _, segIdx := range tasks.Values() {
+					if segIdx != nil && !segIdx.IsDeleted {
+						perSeg[segIdx.IndexID] = model.CloneSegmentIndex(segIdx)
+					}
+				}
+				if len(perSeg) > 0 {
+					segTasks[segmentID] = perSeg
+				}
+			}
+			locks.Unlock(segmentID)
+		}
+	}
+	return defs, segTasks
 }
 
 // getCurrentSegmentIndexTasks snapshots current task slots without the physical

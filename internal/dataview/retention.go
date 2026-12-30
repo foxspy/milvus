@@ -1,9 +1,6 @@
 package dataview
 
 import (
-	"maps"
-	"slices"
-
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 )
 
@@ -46,7 +43,14 @@ func (state *collectionState) recomputeOldestLocked() {
 func (m *dataViewManager) collectionStates() []*collectionState {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return slices.Collect(maps.Values(m.states))
+	states := make([]*collectionState, 0, len(m.states)+len(m.detached))
+	for _, state := range m.states {
+		states = append(states, state)
+	}
+	for state := range m.detached {
+		states = append(states, state)
+	}
+	return states
 }
 
 // Snapshot only immutable map references. Never call into SegmentMeta with
@@ -58,6 +62,9 @@ func (state *collectionState) retainedManifests() ([]map[int64]int64, bool) {
 	defer state.mu.Unlock()
 	versions := make([]map[int64]int64, 0, len(state.versions))
 	for _, entry := range state.versions {
+		if state.dropped && entry.refs.count == 0 {
+			continue
+		}
 		versions = append(versions, entry.manifestVersions)
 	}
 	return versions, true

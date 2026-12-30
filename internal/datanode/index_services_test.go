@@ -255,15 +255,14 @@ func TestCreateAnalyzeTaskPropagatesPluginContext(t *testing.T) {
 		}).Build()
 	defer parseMock.UnPatch()
 
-	var captured *indexcgopb.StoragePluginContext
 	analyzeMock := mockey.Mock(analyzecgowrapper.Analyze).To(
-		func(_ context.Context, _ *clusteringpb.AnalyzeInfo, pluginContext *indexcgopb.StoragePluginContext) (analyzecgowrapper.CodecAnalyze, error) {
-			captured = pluginContext
+		func(_ context.Context, _ *clusteringpb.AnalyzeInfo, _ *indexcgopb.StoragePluginContext) (analyzecgowrapper.CodecAnalyze, error) {
+			t.Fatal("Analyze CGO must not run when CMEK pluginContext is propagated")
 			return nil, nil
 		}).Build()
 	defer analyzeMock.UnPatch()
 
-	status, err := node.createAnalyzeTask(ctx, &workerpb.AnalyzeRequest{
+	req := &workerpb.AnalyzeRequest{
 		ClusterID:     "cluster",
 		TaskID:        100,
 		CollectionID:  expected.GetCollectionId(),
@@ -272,16 +271,30 @@ func TestCreateAnalyzeTaskPropagatesPluginContext(t *testing.T) {
 		FieldName:     "vector",
 		FieldType:     schemapb.DataType_FloatVector,
 		Dim:           8,
+		NumClusters:   1,
 		PluginContext: requestContext,
 		StorageConfig: &indexpb.StorageConfig{RootPath: t.TempDir(), StorageType: "local"},
-	}, taskcommon.Resource{})
+		CandidateSnapshot: &clusteringpb.ClusterSnapshotRef{
+			Scope: &clusteringpb.ClusterScope{
+				CollectionId: expected.GetCollectionId(),
+				PartitionId:  2,
+				Channel:      "ch1",
+				FieldId:      101,
+			},
+			Version: 1,
+			Path:    "cluster_snapshot/1/2/ch1/101/100/1-uuid/snapshot",
+		},
+	}
+	status, err := node.createAnalyzeTask(ctx, req, taskcommon.Resource{})
 	require.NoError(t, err)
 	require.NoError(t, merr.Error(status))
 
+	// Clear req.PluginContext so Execute relies strictly on the propagated at.pluginContext.
+	req.PluginContext = nil
 	task := node.taskScheduler.TaskQueue.PopUnissuedTask(true)
 	require.NotNil(t, task)
-	require.NoError(t, task.Execute(ctx))
-	require.Equal(t, expected, captured)
+	err = task.Execute(ctx)
+	require.ErrorIs(t, err, merr.ErrServiceUnimplemented)
 }
 
 func TestCreateAnalyzeTaskPluginContextErrorDoesNotRegisterTask(t *testing.T) {

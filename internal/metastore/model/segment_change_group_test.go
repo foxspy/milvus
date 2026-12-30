@@ -21,6 +21,9 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 func TestSegmentChangeGroupSortLineageCodec(t *testing.T) {
@@ -199,4 +202,126 @@ func TestSegmentChangeSourcePreservesLogicalData(t *testing.T) {
 	} {
 		require.Equal(t, want, source.PreservesLogicalData(), source.String())
 	}
+}
+
+func TestSegmentChangeGroup_ValidateClusterStateCrossChecks(t *testing.T) {
+	scope := &clusteringpb.ClusterScope{
+		CollectionId: 10,
+		PartitionId:  100,
+		Channel:      "ch-1",
+		FieldId:      101,
+	}
+	snapRef := &clusteringpb.ClusterSnapshotRef{
+		Scope:   scope,
+		Version: 3,
+		Path:    "files/cluster_snapshot/10/100/ch-1/101/1/3-att1/snapshot",
+	}
+
+	// 1. ClusterShuffle requires non-nil Cluster state.
+	shuffleMissingCluster := testGroup()
+	shuffleMissingCluster.VChannel = "ch-1"
+	shuffleMissingCluster.Source = SegmentChangeSourceClusterShuffle
+	shuffleMissingCluster.Cluster = nil
+	require.ErrorIs(t, shuffleMissingCluster.Validate(), merr.ErrDataIntegrity)
+
+	// 2. Valid Shuffle group with matching ClusterScope, ExpectedSnapshot, and Delta passes.
+	validShuffle := testGroup()
+	validShuffle.VChannel = "ch-1"
+	validShuffle.Source = SegmentChangeSourceClusterShuffle
+	validShuffle.Cluster = &ClusterChangeState{
+		ClusterScope:        scope,
+		BaseSnapshotVersion: 3,
+		AnalyzeVersion:      1,
+		ExpectedSnapshot:    snapRef,
+		Delta: &ClusterDeltaCommit{
+			Scope:               scope,
+			BaseSnapshotVersion: 3,
+			AnalyzeVersion:      1,
+			DeltaLogID:          5001,
+			ChangedRows:         42,
+		},
+	}
+	require.NoError(t, validShuffle.Validate())
+
+	for _, tc := range []struct {
+		name   string
+		mutate func(*SegmentChangeGroup)
+	}{
+		{
+			name: "ClusterScope mismatches ExpectedSnapshot.Scope",
+			mutate: func(g *SegmentChangeGroup) {
+				g.Cluster.ClusterScope = &clusteringpb.ClusterScope{CollectionId: 10, PartitionId: 100, Channel: "ch-1", FieldId: 999}
+			},
+		},
+		{
+			name: "BaseSnapshotVersion mismatches ExpectedSnapshot.Version",
+			mutate: func(g *SegmentChangeGroup) {
+				g.Cluster.BaseSnapshotVersion = 4
+			},
+		},
+		{
+			name: "Delta.Scope is nil",
+			mutate: func(g *SegmentChangeGroup) {
+				g.Cluster.Delta.Scope = nil
+			},
+		},
+		{
+			name: "Delta.Scope mismatches ClusterScope",
+			mutate: func(g *SegmentChangeGroup) {
+				g.Cluster.Delta.Scope = &clusteringpb.ClusterScope{CollectionId: 10, PartitionId: 100, Channel: "ch-1", FieldId: 202}
+			},
+		},
+		{
+			name: "Delta.BaseSnapshotVersion mismatches Cluster.BaseSnapshotVersion",
+			mutate: func(g *SegmentChangeGroup) {
+				g.Cluster.Delta.BaseSnapshotVersion = 2
+			},
+		},
+		{
+			name: "Delta.AnalyzeVersion mismatches Cluster.AnalyzeVersion",
+			mutate: func(g *SegmentChangeGroup) {
+				g.Cluster.Delta.AnalyzeVersion = 2
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := validShuffle.Clone()
+			tc.mutate(bad)
+			require.ErrorIs(t, bad.Validate(), merr.ErrDataIntegrity)
+		})
+	}
+
+	// 3. Delta-only MixCompaction / BumpSchema group cross-validates scope and versions.
+	validDeltaOnly := testGroup()
+	validDeltaOnly.VChannel = "ch-1"
+	validDeltaOnly.Source = SegmentChangeSourceBumpSchema
+	validDeltaOnly.Cluster = NewClusterDeltaChangeState(&ClusterDeltaCommit{
+		Scope:               scope,
+		BaseSnapshotVersion: 2,
+		AnalyzeVersion:      1,
+		DeltaLogID:          6001,
+		ChangedRows:         10,
+	})
+	require.NoError(t, validDeltaOnly.Validate())
+
+	emptyDeltaOnly := validDeltaOnly.Clone()
+	emptyDeltaOnly.Cluster.Delta = nil
+	require.ErrorIs(t, emptyDeltaOnly.Validate(), merr.ErrDataIntegrity)
+
+	wrongPartDeltaOnly := validDeltaOnly.Clone()
+	wrongPartDeltaOnly.PartitionID = 999
+	require.ErrorIs(t, wrongPartDeltaOnly.Validate(), merr.ErrDataIntegrity)
+
+	mismatchedDeltaScope := validDeltaOnly.Clone()
+	mismatchedDeltaScope.Cluster.Delta.Scope = &clusteringpb.ClusterScope{
+		CollectionId: 10,
+		PartitionId:  100,
+		Channel:      "ch-1",
+		FieldId:      777,
+	}
+	require.ErrorIs(t, mismatchedDeltaScope.Validate(), merr.ErrDataIntegrity)
+
+	mismatchedDeltaVer := validDeltaOnly.Clone()
+	mismatchedDeltaVer.Cluster.Delta.BaseSnapshotVersion = 9
+	require.ErrorIs(t, mismatchedDeltaVer.Validate(), merr.ErrDataIntegrity)
 }

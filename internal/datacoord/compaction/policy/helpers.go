@@ -49,8 +49,20 @@ func HasPendingTruncateOrSnapshot(collectionID int64) bool {
 	return broadcast.HasPendingBroadcast(collectionID, message.MessageTypeTruncateCollection, message.MessageTypeCreateSnapshot)
 }
 
+// IsCollectionTruncating reports whether coll has an in-flight TruncateCollection
+// WAL broadcast or carries the legacy CollectionOnTruncatingKey barrier property.
+func IsCollectionTruncating(coll *meta.CollectionInfo) bool {
+	if coll == nil || HasPendingTruncate(coll.ID) {
+		return true
+	}
+	if _, ok := common.GetStringValue(coll.Properties, common.CollectionOnTruncatingKey); ok {
+		return true
+	}
+	return false
+}
+
 func IsCollectionAutoCompactionEnabled(coll *meta.CollectionInfo) bool {
-	if coll == nil || HasPendingTruncateOrSnapshot(coll.ID) {
+	if coll == nil || IsCollectionTruncating(coll) || HasPendingSnapshot(coll.ID) {
 		return false
 	}
 	if coll.IsExternal() {
@@ -310,6 +322,8 @@ func GetCompactionMergeInfo(task *datapb.CompactionTask) *milvuspb.CompactionMer
 	if len(task.GetResultSegments()) > 0 {
 		target = task.GetResultSegments()[0]
 	}
+	// Restore is a Coordinator execution mode; workers and public APIs use the ordinary L0 type.
+	// ClusterShuffleCompaction is an internal two-channel cluster shuffle mode exposed publicly as Clustering.
 	typ := task.GetType()
 	switch typ {
 	case datapb.CompactionType_RestoreLevel0DeleteCompaction:
@@ -318,6 +332,8 @@ func GetCompactionMergeInfo(task *datapb.CompactionTask) *milvuspb.CompactionMer
 		// The public protocol has no hash-split type. Keep the plan, state
 		// and all input/output IDs available to existing clients.
 		typ = datapb.CompactionType_UndefinedCompaction
+	case datapb.CompactionType_ClusterShuffleCompaction:
+		typ = datapb.CompactionType_ClusteringCompaction
 	}
 	return &milvuspb.CompactionMergeInfo{
 		Sources:       task.GetInputSegments(),
@@ -339,11 +355,12 @@ func IsNormalManualCompactionSegment(segment *meta.SegmentInfo) bool {
 		meta.IsFlushed(segment) &&
 		!segment.GetIsImporting() &&
 		segment.GetLevel() != datapb.SegmentLevel_L0 &&
-		segment.GetLevel() != datapb.SegmentLevel_L2
+		(segment.GetLevel() != datapb.SegmentLevel_L2 || segment.GetClusterGroupId() > 0)
 }
 
 func IsSharedCompactionSelectable(mt *meta.Meta, segment *meta.SegmentInfo) bool {
-	return !segment.IsCompacting && !mt.IsSegmentCompactionProtected(segment.GetID())
+	return !segment.IsCompacting && !mt.IsSegmentCompactionProtected(segment.GetID()) &&
+		(mt == nil || !mt.IsSegmentChangeCompactionExcluded(segment.GetCollectionID(), segment.GetID()))
 }
 
 func IsMixCompactionSelectable(mt *meta.Meta, segment *meta.SegmentInfo) bool {

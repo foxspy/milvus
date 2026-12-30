@@ -18,6 +18,7 @@ package metastore
 
 import (
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 )
 
 // ActionType classifies the intent of an UpdateAction.
@@ -49,6 +50,17 @@ const (
 // CollectionEntry targets a collection and its children.
 type CollectionEntry struct {
 	Collection *model.Collection
+}
+
+// ClusterDeltaLedgerEntry targets a ClusterScope's pure inline double-buffered
+// delta ledger (or a collection/partition prefix for ActionDelete when PrefixOnly is set).
+type ClusterDeltaLedgerEntry struct {
+	Scope          *clusteringpb.ClusterScope
+	Ledger         *clusteringpb.ClusterDeltaLedgerProto
+	CollectionID   int64
+	PartitionID    int64
+	PrefixOnly     bool
+	CollectionWide bool
 }
 
 // UpdateAction is a single composable write against a metastore catalog,
@@ -144,4 +156,26 @@ func CreateCollection(coll *model.Collection) UpdateAction {
 // DropCollection returns an UpdateAction that drops coll.
 func DropCollection(coll *model.Collection) UpdateAction {
 	return UpdateAction{Type: ActionDelete, Entry: CollectionEntry{Collection: coll}}
+}
+
+// SaveClusterDeltaLedger returns a commit-marked UpdateAction that persists a
+// ClusterScope's pure inline double-buffered delta ledger atomically with its DataView.
+func SaveClusterDeltaLedger(scope *clusteringpb.ClusterScope, ledger *clusteringpb.ClusterDeltaLedgerProto) UpdateAction {
+	return UpdateAction{Type: ActionUpdate, Entry: ClusterDeltaLedgerEntry{Scope: scope, Ledger: ledger}}
+}
+
+// DeleteClusterDeltaLedger returns a commit-marked UpdateAction that removes a
+// ClusterScope's delta ledger record.
+func DeleteClusterDeltaLedger(scope *clusteringpb.ClusterScope) UpdateAction {
+	return UpdateAction{Type: ActionDelete, Entry: ClusterDeltaLedgerEntry{Scope: scope}}
+}
+
+// DeleteCollectionClusterDeltaLedgers removes all cluster delta ledgers under collectionID.
+func DeleteCollectionClusterDeltaLedgers(collectionID int64) UpdateAction {
+	return UpdateAction{Type: ActionDelete, Entry: ClusterDeltaLedgerEntry{CollectionID: collectionID, PrefixOnly: true, CollectionWide: true}}
+}
+
+// DeletePartitionClusterDeltaLedgers removes all cluster delta ledgers under (collectionID, partitionID).
+func DeletePartitionClusterDeltaLedgers(collectionID, partitionID int64) UpdateAction {
+	return UpdateAction{Type: ActionDelete, Entry: ClusterDeltaLedgerEntry{CollectionID: collectionID, PartitionID: partitionID, PrefixOnly: true, CollectionWide: false}}
 }

@@ -31,6 +31,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
+	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -424,6 +425,152 @@ func Analyze(rawDataSize int64) taskcommon.Resource {
 	}
 }
 
+const (
+	defaultClusterStatsInitSampleRatio         = 0.10
+	defaultClusterStatsInitTrainSizeLimitBytes = int64(4096) << 20
+)
+
+// ClusterStatsInitSampleRatio resolves the fraction of target field data sampled by ClusterStatsInit.
+func ClusterStatsInitSampleRatio(sampleRatio float64) float64 {
+	if sampleRatio <= 0 || sampleRatio > 1 || math.IsNaN(sampleRatio) || math.IsInf(sampleRatio, 0) {
+		sampleRatio = paramtable.Get().DataCoordCfg.ClusterIndexVectorTrainSampleRatio.GetAsFloat()
+	}
+	if sampleRatio <= 0 || sampleRatio > 1 || math.IsNaN(sampleRatio) || math.IsInf(sampleRatio, 0) {
+		sampleRatio = defaultClusterStatsInitSampleRatio
+	}
+	return sampleRatio
+}
+
+// ClusterStatsInitTrainSizeLimitBytes resolves the fixed sampled training byte ceiling
+// configured by dataCoord.clusterIndex.clusterTrainSizeLimit (in MB, default 4096 MB).
+func ClusterStatsInitTrainSizeLimitBytes(limitBytes int64) int64 {
+	if limitBytes > 0 {
+		return limitBytes
+	}
+	mb := paramtable.Get().DataCoordCfg.ClusterIndexClusterTrainSizeLimit.GetAsFloat()
+	if mb <= 0 || math.IsNaN(mb) || math.IsInf(mb, 0) {
+		return defaultClusterStatsInitTrainSizeLimitBytes
+	}
+	bytes := mb * float64(1<<20)
+	if bytes >= float64(math.MaxInt64) {
+		return math.MaxInt64
+	}
+	return max(int64(1), int64(bytes))
+}
+
+// ClusterStatsInitSampleBytes returns min(clusterTrainSizeLimitBytes, ceil(fieldSize * sampleRatio)).
+func ClusterStatsInitSampleBytes(fieldSize, trainSizeLimitBytes int64, sampleRatio float64) int64 {
+	raw := max(fieldSize, 0)
+	if raw == 0 {
+		return 0
+	}
+	sampled := max(int64(1), min(raw, scaled(raw, ClusterStatsInitSampleRatio(sampleRatio))))
+	return min(sampled, ClusterStatsInitTrainSizeLimitBytes(trainSizeLimitBytes))
+}
+
+// ClusterStatsInitEffectiveSampleRatio returns the effective proportional sampling ratio
+// min(sampleRatio, clusterTrainSizeLimitBytes / fieldSize) in (0, 1].
+func ClusterStatsInitEffectiveSampleRatio(fieldSize, trainSizeLimitBytes int64, sampleRatio float64) float64 {
+	base := ClusterStatsInitSampleRatio(sampleRatio)
+	if fieldSize <= 0 {
+		return base
+	}
+	sampled := ClusterStatsInitSampleBytes(fieldSize, trainSizeLimitBytes, base)
+	return min(base, min(1.0, max(float64(sampled)/float64(fieldSize), math.SmallestNonzeroFloat64)))
+}
+
+// ClusterStatsInitVectorPeakBytes estimates peak C++ training working-set bytes
+// (raw sample buffer + FP32 conversion buffer for half-precision vectors + 3 FP32 centroid buffers).
+func ClusterStatsInitVectorPeakBytes(sampledBytes, dim int64, fieldType schemapb.DataType, numClusters int64) int64 {
+	if sampledBytes <= 0 || dim <= 0 || !clusterutil.IsVectorClusterDataType(fieldType) {
+		return sampledBytes
+	}
+	elemSize := int64(typeutil.VectorTypeSize(fieldType))
+	if elemSize <= 0 || dim > math.MaxInt64/elemSize {
+		return sampledBytes
+	}
+	rowBytes := dim * elemSize
+	sampleRows := max(int64(1), sampledBytes/rowBytes)
+	live := sampledBytes
+	if elemSize < 4 {
+		// Knowhere holds an FP32 conversion copy alongside the half-precision sample buffer.
+		fp32RowBytes := dim * 4
+		if sampleRows > (math.MaxInt64-live)/fp32RowBytes {
+			return math.MaxInt64
+		}
+		live += sampleRows * fp32RowBytes
+	}
+	if numClusters > 0 && dim <= math.MaxInt64/12 {
+		kEff := min(numClusters, sampleRows)
+		perCentroid := dim * 12 // 3 * dim * sizeof(float)
+		if kEff > (math.MaxInt64-live)/perCentroid {
+			return math.MaxInt64
+		}
+		live += kEff * perCentroid
+	}
+	return live
+}
+
+// ClusterStatsInitVector prices vector ClusterStatsInit at max(Analyze(sampledBytes), cppPeakBytes)
+// without scaling or clamping by worker node memory size.
+func ClusterStatsInitVector(fieldSize, dim int64, fieldType schemapb.DataType, numClusters, trainSizeLimitBytes int64, sampleRatio float64) taskcommon.Resource {
+	sampled := ClusterStatsInitSampleBytes(fieldSize, trainSizeLimitBytes, sampleRatio)
+	res := Analyze(sampled)
+	if peak := ClusterStatsInitVectorPeakBytes(sampled, dim, fieldType, numClusters); peak > res.Memory {
+		res.Memory = peak
+	}
+	return res
+}
+
+// ClusterStatsInit prices Cluster Index V=1 initialization at min(clusterTrainSizeLimit, fieldSize * sampleRatio)
+// without scaling or clamping by worker node memory size.
+func ClusterStatsInit(fieldSize int64, sampleRatio float64) taskcommon.Resource {
+	return Analyze(ClusterStatsInitSampleBytes(fieldSize, 0, sampleRatio))
+}
+
+const (
+	// clusterRefreshMinTransientBytes bounds the 16-way range-backed delta readers (~64 MiB),
+	// the bounded split sample reservoir (64 MiB), and projected segment batch decode buffers.
+	clusterRefreshMinTransientBytes = 128 * 1024 * 1024
+	// clusterRefreshCentroidScalarOverheadBytes covers CentroidRow struct/slice headers (~96 B)
+	// plus Knowhere HNSW (M=16) HeadIndex graph link & neighbor lists (~288 B) per centroid.
+	clusterRefreshCentroidScalarOverheadBytes = 384
+)
+
+// ClusterStatsRefresh prices the standalone 4-step ClusterStatsRefresh task from both
+// transient reader/split/decode buffers (segBytes) and snapshot centroid workspace geometry
+// (FP32 centroids [4B] + FP64 accumulator [8B] + flat/HeadIndex copy [4B] = 16*dim + 384 B per centroid).
+func ClusterStatsRefresh(segBytes, numCentroids, dim int64) taskcommon.Resource {
+	if segBytes <= 0 {
+		segBytes = paramtable.Get().DataCoordCfg.SegmentMaxSize.GetAsInt64() * 1024 * 1024
+	}
+	transientBytes := max(segBytes, int64(clusterRefreshMinTransientBytes))
+	var centroidWorkspaceBytes int64
+	if numCentroids > 0 && dim > 0 {
+		perCentroid := int64(clusterRefreshCentroidScalarOverheadBytes)
+		if dim <= (math.MaxInt64-perCentroid)/16 {
+			perCentroid += 16 * dim
+		} else {
+			perCentroid = math.MaxInt64
+		}
+		if numCentroids <= math.MaxInt64/perCentroid {
+			centroidWorkspaceBytes = numCentroids * perCentroid
+		} else {
+			centroidWorkspaceBytes = math.MaxInt64
+		}
+	}
+	totalBytes := transientBytes
+	if centroidWorkspaceBytes > math.MaxInt64-totalBytes {
+		totalBytes = math.MaxInt64
+	} else {
+		totalBytes += centroidWorkspaceBytes
+	}
+	return taskcommon.Resource{
+		CPU:    max(paramtable.Get().DataCoordCfg.TaskResourceAnalyzeCPU.GetAsInt64(), 1),
+		Memory: ClampMemory(totalBytes),
+	}
+}
+
 // Snapshot delete reservations are independent of the row working set.
 func importResource(basis, fixedBytes int64, cpu, factor *paramtable.ParamItem) taskcommon.Resource {
 	return taskcommon.Resource{
@@ -760,4 +907,8 @@ func (c *Cache) Get(compute func() (taskcommon.Resource, bool)) taskcommon.Resou
 		c.value.Store(&res)
 	}
 	return res
+}
+
+func (c *Cache) Reset() {
+	c.value.Store(nil)
 }

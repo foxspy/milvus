@@ -31,20 +31,25 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/datacoord/analyze"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/types"
+	"github.com/milvus-io/milvus/internal/util/clustering"
+	"github.com/milvus-io/milvus/internal/util/clusterquery"
 	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
 	typeutil2 "github.com/milvus-io/milvus/internal/util/typeutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -296,6 +301,22 @@ func (s *Server) CreateIndex(ctx context.Context, req *indexpb.CreateIndexReques
 		metrics.IndexRequestCounter.WithLabelValues(metrics.FailLabel).Inc()
 		return merr.Status(err), nil
 	}
+	if err := s.validateClusteringSnapshotIndexCompatibility(
+		ctx,
+		coll,
+		field,
+		isVector,
+		req.GetIsAutoIndex(),
+		req.GetUserAutoindexMetricTypeSpecified(),
+		req.GetIndexParams(),
+	); err != nil {
+		mlog.Warn(ctx, "incompatible index params for immutable cluster stats snapshot in CreateIndex",
+			mlog.FieldCollectionID(req.GetCollectionID()),
+			mlog.FieldFieldID(req.GetFieldID()),
+			mlog.Err(err))
+		metrics.IndexRequestCounter.WithLabelValues(metrics.FailLabel).Inc()
+		return merr.Status(err), nil
+	}
 
 	defaultBaseName := field.GetName()
 	if isJSON {
@@ -405,6 +426,237 @@ func sortParamsByKey(lists ...[]*commonpb.KeyValuePair) {
 			return strings.Compare(a.GetKey(), b.GetKey())
 		})
 	}
+}
+
+// validateClusteringSnapshotIndexCompatibility enforces C-GIDX-06: vector clustering key
+// fields require an explicit supported non-FLAT ANN index and explicit metric_type from the
+// first CreateIndex (before V=1), and once a ClusterStatsSnapshot is published (or in flight,
+// including on legacy implicit clustering key collections) its metric_type is immutable.
+func (s *Server) validateClusteringSnapshotIndexCompatibility(
+	ctx context.Context,
+	coll *meta.CollectionInfo,
+	field *schemapb.FieldSchema,
+	isVector bool,
+	isAutoIndex bool,
+	userAutoIndexMetricSpecified bool,
+	indexParams []*commonpb.KeyValuePair,
+) error {
+	if !isVector || coll == nil || coll.Schema == nil || field == nil {
+		return nil
+	}
+	ckField := clustering.GetClusteringKeyField(coll.Schema)
+	isExplicitClusteringKey := ckField != nil && ckField.GetFieldID() == field.GetFieldID()
+
+	hasImmutableSnapshot, expectedMetric, err := s.resolveLockedClusteringVectorMetric(ctx, coll.ID, field.GetFieldID())
+	if err != nil {
+		return err
+	}
+	if !isExplicitClusteringKey && !hasImmutableSnapshot {
+		return nil
+	}
+
+	reqIndexType := common.GetIndexType(indexParams)
+	if !clusterquery.IsClusterSupportedVectorIndexType(reqIndexType) {
+		return merr.WrapErrParameterInvalidMsg(
+			"cannot create index type %s on vector clustering key field %s; exact KNN indexes are not supported",
+			reqIndexType, field.GetName(),
+		)
+	}
+	if isAutoIndex && !userAutoIndexMetricSpecified {
+		return merr.WrapErrParameterInvalidMsg(
+			"metric_type must be explicitly specified when creating AUTOINDEX on vector clustering key field %s",
+			field.GetName(),
+		)
+	}
+
+	reqMetricRaw, mErr := funcutil.GetAttrByKeyFromRepeatedKV(common.MetricTypeKey, indexParams)
+	if mErr != nil || strings.TrimSpace(reqMetricRaw) == "" {
+		return merr.WrapErrParameterInvalidMsg(
+			"metric_type is required when creating vector index on clustering key field %s",
+			field.GetName(),
+		)
+	}
+	normReqMetric, nErr := clusterutil.NormalizeMetricType(reqMetricRaw)
+	if nErr != nil {
+		return merr.WrapErrParameterInvalidErr(
+			nErr,
+			"unsupported metric_type %s on vector clustering key field %s",
+			reqMetricRaw, field.GetName(),
+		)
+	}
+
+	if !hasImmutableSnapshot {
+		return nil
+	}
+	if expectedMetric == "" {
+		return merr.WrapErrServiceUnavailable(
+			fmt.Sprintf("cannot verify immutable cluster stats snapshot metric_type on field %s while cluster initialization is in flight", field.GetName()),
+		)
+	}
+	if normReqMetric != expectedMetric {
+		return merr.WrapErrParameterInvalidMsg(
+			"cannot change metric_type of vector clustering key field %s from %s to %s because its cluster stats snapshot cannot be replaced",
+			field.GetName(), expectedMetric, normReqMetric,
+		)
+	}
+	return nil
+}
+
+// ValidateEnableClusteringKey verifies that enabling is_clustering_key=true on fieldID via
+// AlterCollectionField does not conflict with an existing immutable ClusterStatsSnapshot on
+// another field or an already-created unsupported exact KNN vector index on fieldID.
+func (s *Server) ValidateEnableClusteringKey(ctx context.Context, collectionID, fieldID int64) error {
+	if s == nil || collectionID <= 0 || fieldID <= 0 {
+		return nil
+	}
+	// Scan analyzeMeta BEFORE DataViewManager.Latest to pair lock-free with
+	// reconcileOneInitTask (which publishes DataView before marking AnalyzeTask.Reconciled).
+	if s.analyzeMeta != nil {
+		for _, t := range s.analyzeMeta.GetAllTasks() {
+			if t == nil || t.GetReconciled() || t.GetCollectionID() != collectionID || !analyze.IsClusterInitAnalyzeTask(t) {
+				continue
+			}
+			if t.GetState() == indexpb.JobState_JobStateFailed {
+				continue
+			}
+			if t.GetFieldID() > 0 && t.GetFieldID() != fieldID {
+				return merr.WrapErrParameterInvalidMsg(
+					"collection %d already has an active cluster initialization bound to fieldID %d; cannot enable is_clustering_key on fieldID %d",
+					collectionID, t.GetFieldID(), fieldID,
+				)
+			}
+		}
+	}
+	if s.meta != nil && s.meta.DataViewManager != nil {
+		lease, err := s.meta.DataViewManager.Latest(ctx, collectionID)
+		if err != nil {
+			return err
+		}
+		if lease != nil {
+			defer lease.Deref()
+			dv := lease.DataView()
+			for _, shard := range dv.GetShards() {
+				for _, part := range shard.GetPartitions() {
+					for _, ref := range part.GetClusterStats() {
+						if ref != nil && ref.GetVersion() > 0 && ref.GetPath() != "" {
+							existingFID := ref.GetScope().GetFieldId()
+							if existingFID > 0 && existingFID != fieldID {
+								return merr.WrapErrParameterInvalidMsg(
+									"collection %d already has an immutable cluster stats snapshot bound to fieldID %d; cannot enable is_clustering_key on fieldID %d",
+									collectionID, existingFID, fieldID,
+								)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	if s.indexMeta != nil && s.meta != nil {
+		if coll := s.meta.GetCollection(collectionID); coll != nil && coll.Schema != nil {
+			if target := typeutil.GetFieldByID(coll.Schema, fieldID); target != nil && typeutil.IsVectorType(target.GetDataType()) {
+				for _, idx := range s.indexMeta.GetIndexesForCollection(collectionID, "") {
+					if idx == nil || idx.FieldID != fieldID || idx.IsDeleted {
+						continue
+					}
+					params := append(slices.Clone(idx.TypeParams), idx.IndexParams...)
+					idxType := common.GetIndexType(params)
+					if !clusterquery.IsClusterSupportedVectorIndexType(idxType) {
+						return merr.WrapErrParameterInvalidMsg(
+							"cannot enable is_clustering_key on vector field %s because existing index %s uses unsupported exact KNN index type %s",
+							target.GetName(), idx.IndexName, idxType,
+						)
+					}
+					if rawMetric, mErr := funcutil.GetAttrByKeyFromRepeatedKV(common.MetricTypeKey, params); mErr != nil || strings.TrimSpace(rawMetric) == "" {
+						return merr.WrapErrParameterInvalidMsg(
+							"cannot enable is_clustering_key on vector field %s because existing index %s lacks metric_type",
+							target.GetName(), idx.IndexName,
+						)
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Server) resolveLockedClusteringVectorMetric(ctx context.Context, collectionID, fieldID int64) (bool, string, error) {
+	extractRefMetric := func(ref *clusteringpb.ClusterSnapshotRef) (bool, string, error) {
+		if ref == nil || ref.GetVersion() <= 0 || ref.GetPath() == "" || s.meta == nil {
+			return false, "", nil
+		}
+		snap, err := s.meta.LoadClusterStatsSnapshot(ctx, ref.GetPath(), ref)
+		if err != nil {
+			return true, "", err
+		}
+		if snap == nil || snap.Metadata() == nil {
+			return true, "", merr.WrapErrDataIntegrityMsg("cluster stats snapshot metadata missing at %s", ref.GetPath())
+		}
+		rawMetric := snap.Metadata().GetVector().GetMetricType()
+		if rawMetric == "" {
+			return true, "", merr.WrapErrDataIntegrityMsg("cluster stats snapshot missing vector metric_type at %s", ref.GetPath())
+		}
+		norm, normErr := clusterutil.NormalizeMetricType(rawMetric)
+		if normErr != nil {
+			return true, "", normErr
+		}
+		return true, norm, nil
+	}
+
+	// Scan analyzeMeta BEFORE DataViewManager.Latest to pair lock-free with
+	// reconcileOneInitTask (which calls commitView() before applyAnalyze()), and
+	// skip undispatched JobStateInit (Version == 0) tasks before reading locked metric / deleted index history.
+	if s.analyzeMeta != nil {
+		for _, t := range s.analyzeMeta.GetAllTasks() {
+			if t == nil || t.GetReconciled() || t.GetCollectionID() != collectionID || t.GetFieldID() != fieldID {
+				continue
+			}
+			if !analyze.IsClusterInitAnalyzeTask(t) || t.GetState() == indexpb.JobState_JobStateFailed {
+				continue
+			}
+			if pub := t.GetPublishedSnapshot(); pub != nil && pub.GetPath() != "" {
+				return extractRefMetric(pub)
+			}
+			if t.GetState() == indexpb.JobState_JobStateInit && t.GetVersion() == 0 {
+				continue
+			}
+			if locked := s.analyzeMeta.GetTaskLockedMetric(t.GetTaskID()); locked != "" {
+				return true, locked, nil
+			}
+			if s.indexMeta != nil {
+				if prevIdx := s.indexMeta.GetLatestFieldIndexIncludingDeleted(collectionID, fieldID); prevIdx != nil {
+					params := append(slices.Clone(prevIdx.TypeParams), prevIdx.IndexParams...)
+					if raw, err := funcutil.GetAttrByKeyFromRepeatedKV(common.MetricTypeKey, params); err == nil && raw != "" {
+						if norm, nErr := clusterutil.NormalizeMetricType(raw); nErr == nil {
+							return true, norm, nil
+						}
+					}
+				}
+			}
+			return true, "", nil
+		}
+	}
+
+	if s.meta != nil && s.meta.DataViewManager != nil {
+		lease, err := s.meta.DataViewManager.Latest(ctx, collectionID)
+		if err != nil {
+			return false, "", err
+		}
+		if lease != nil {
+			defer lease.Deref()
+			dv := lease.DataView()
+			for _, shard := range dv.GetShards() {
+				for _, part := range shard.GetPartitions() {
+					for _, ref := range part.GetClusterStats() {
+						if ref != nil && ref.GetVersion() > 0 && ref.GetPath() != "" && ref.GetScope().GetFieldId() == fieldID {
+							return extractRefMetric(ref)
+						}
+					}
+				}
+			}
+		}
+	}
+	return false, "", nil
 }
 
 func (s *Server) AlterIndex(ctx context.Context, req *indexpb.AlterIndexRequest) (*commonpb.Status, error) {
