@@ -565,6 +565,36 @@ func Test_parseIndexParamsRejectsFinalIndexParamsOverLimit(t *testing.T) {
 	assert.Contains(t, err.Error(), "index params size")
 }
 
+func Test_parseIndexParams_ScalarClusteredHNSWDefaultsToGraph(t *testing.T) {
+	params := paramtable.Get()
+	t.Cleanup(func() { params.Reset(params.AutoIndexConfig.Enable.Key) })
+	require.NoError(t, params.Save(params.AutoIndexConfig.Enable.Key, "false"))
+
+	clusteredSchema := &schemapb.CollectionSchema{
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "id", DataType: schemapb.DataType_VarChar, IsPrimaryKey: true},
+			{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector, TypeParams: []*commonpb.KeyValuePair{{Key: DimKey, Value: "256"}}},
+			{FieldID: 106, Name: "cluster_key", DataType: schemapb.DataType_Int64, IsClusteringKey: true},
+		},
+	}
+	vecField := clusteredSchema.Fields[1]
+	task := &CreateIndexTask{
+		collectionSchema: clusteredSchema,
+		fieldSchema:      vecField,
+		req: &milvuspb.CreateIndexRequest{
+			FieldName: "vec",
+			ExtraParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: "HNSW"},
+				{Key: common.MetricTypeKey, Value: "COSINE"},
+				{Key: common.ParamsKey, Value: `{"M":16,"efConstruction":200}`},
+			},
+		},
+	}
+	require.NoError(t, task.parseIndexParams(context.Background()))
+	got := funcutil.KeyValuePair2Map(task.newIndexParams)
+	assert.Equal(t, "GRAPH", got["index_algo"])
+}
+
 func Test_parseIndexParams_DiskANNPrecedence(t *testing.T) {
 	params := paramtable.Get()
 	genericKey := "knowhere.DISKANN.build.pq_code_budget_gb_ratio"

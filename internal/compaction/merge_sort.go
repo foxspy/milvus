@@ -17,6 +17,7 @@
 package compaction
 
 import (
+	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 )
 
@@ -25,19 +26,22 @@ import (
 // ordered by the plan's merge key. A plan that is not eligible falls back to
 // mergeSplit, which does not assume ordering.
 //
-// Strategy dispatch: only data_sorted inputs (physically PK-ordered) are
-// eligible. pk_indexed inputs carry a segment-local PK lookup index instead of
-// a physical reorder — they are insert-order (heap) and can never merge-sort;
-// the sorted-flag check below already rejects them (a pk_indexed segment has
-// IsSorted=false). A coexisting segment (DataSorted && PKIndexed) is
-// physically ordered. DataCoord disables UseMergeSort on lookup-enabled mix
-// plans so even an all-sorted input group can switch to unsorted outputs.
+// Strategy dispatch: only data_sorted inputs (physically PK-ordered or
+// composite [clusteringKey, PK]-ordered) are eligible. pk_indexed inputs carry
+// a segment-local PK lookup index instead of a physical reorder — they are
+// insert-order (heap) and can never merge-sort; the sorted-flag check below
+// already rejects them.
 func CanMergeSort(plan *datapb.CompactionPlan, params Params) bool {
 	if !params.UseMergeSort {
 		return false
 	}
+	compositeSorted := importutilv2.UsesCompositeSortOrder(plan.GetSchema())
 	for _, segment := range plan.GetSegmentBinlogs() {
-		if !segment.GetIsSorted() {
+		sortedByMergeKey := segment.GetIsSorted()
+		if compositeSorted {
+			sortedByMergeKey = segment.GetIsSortedByNamespace()
+		}
+		if !sortedByMergeKey {
 			return false
 		}
 	}

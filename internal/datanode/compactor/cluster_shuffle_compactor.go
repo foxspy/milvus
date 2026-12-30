@@ -41,6 +41,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/clusteringindex"
 	"github.com/milvus-io/milvus/internal/util/clusterparquet"
+	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -121,6 +122,15 @@ func (b *shuffleGroupBuffer) WriteRecord(r storage.Record, row int) error {
 	b.lock.Lock()
 	defer b.lock.Unlock()
 	return b.appendSelected(r, singleRow[:])
+}
+
+func (b *shuffleGroupBuffer) WriteSelected(r storage.Record, rows []int) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	b.lock.Lock()
+	defer b.lock.Unlock()
+	return b.appendSelected(r, rows)
 }
 
 func (b *shuffleGroupBuffer) appendSelected(r storage.Record, rows []int) error {
@@ -682,6 +692,253 @@ func (t *clusterShuffleCompactionTask) openShuffleSegmentReader(
 	rr = newMaterializedRecordReader(rr, materializer)
 	rr = wrapReaderWithTimestampOverwrite(rr, segment.GetCommitTimestamp())
 	return rr, nil
+}
+
+func (t *clusterShuffleCompactionTask) canMergeSortedScalarShuffle(
+	inputSegments []*datapb.CompactionSegmentBinlogs,
+) ([]int64, bool) {
+	if t.stable == nil || !t.stable.isScalar || t.lobContext != nil || len(inputSegments) <= 1 {
+		return nil, false
+	}
+	maxSegs := t.compactionParams.MaxSegmentMergeSort
+	if maxSegs <= 0 {
+		maxSegs = 30
+	}
+	if len(inputSegments) > maxSegs || t.clusteringKeyField == nil {
+		return nil, false
+	}
+	sortByFields, err := importutilv2.SortFieldIDs(t.plan.GetSchema())
+	if err != nil || len(sortByFields) != 2 || sortByFields[0] != t.clusteringKeyField.GetFieldID() {
+		return nil, false
+	}
+	for _, seg := range inputSegments {
+		if seg.GetClusterGroupId() > 0 || seg.GetLevel() == datapb.SegmentLevel_L2 || !seg.GetIsSortedByNamespace() {
+			return nil, false
+		}
+	}
+	return sortByFields, true
+}
+
+type scalarShuffleMergeWriter struct {
+	task           *clusterShuffleCompactionTask
+	ctx            context.Context
+	segGroupDeltas map[int64]int64
+	segChangedRows int64
+	remained       int64
+	runRows        []int
+}
+
+func (w *scalarShuffleMergeWriter) GetWrittenUncompressed() uint64 { return 0 }
+func (w *scalarShuffleMergeWriter) Close() error                   { return nil }
+
+func (w *scalarShuffleMergeWriter) flushRun(r storage.Record, dstGID int64) error {
+	if len(w.runRows) == 0 {
+		return nil
+	}
+	groupBuffer := w.task.stable.groups[dstGID]
+	if groupBuffer == nil {
+		return merr.WrapErrDataIntegrityMsg("cluster shuffle routed to unknown group %d", dstGID)
+	}
+	if err := groupBuffer.WriteSelected(r, w.runRows); err != nil {
+		return err
+	}
+	n := int64(len(w.runRows))
+	w.segChangedRows += n
+	w.segGroupDeltas[dstGID] += n
+	w.task.writtenRowNum.Add(n)
+	w.remained += n
+	w.runRows = w.runRows[:0]
+	if w.task.getBufferTotalUsedMemorySize() > w.task.getMemoryBufferHighWatermark() {
+		if err := w.task.flushLargestBuffers(w.ctx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (w *scalarShuffleMergeWriter) Write(r storage.Record) error {
+	if r == nil || r.Len() == 0 {
+		return nil
+	}
+	if err := w.ctx.Err(); err != nil {
+		return err
+	}
+	t := w.task
+	clusteringKeyColumn, _ := storage.TryRecordColumn(r, t.clusteringKeyField.GetFieldID())
+	w.runRows = w.runRows[:0]
+	var currentGID int64
+	var hasRun bool
+	for row := 0; row < r.Len(); row++ {
+		scalarKey, err := readCompactionScalarValue(clusteringKeyColumn, t.clusteringKeyField, row)
+		if err != nil {
+			return err
+		}
+		if scalarKey == nil && t.stable.scalarNullGID <= 0 {
+			return merr.WrapErrDataIntegrityMsg(
+				"NULL scalar clustering key encountered without is_null_group group in snapshot v%d",
+				t.stable.snapshotVersion,
+			)
+		}
+		_, dstGID, err := clusterutil.FindScalarGroupWithNullGroup(
+			t.clusteringKeyField.GetDataType(), t.stable.scalarRanges, t.stable.scalarNullGID, scalarKey,
+		)
+		if err != nil {
+			return err
+		}
+		if hasRun && dstGID != currentGID {
+			if err := w.flushRun(r, currentGID); err != nil {
+				return err
+			}
+		}
+		currentGID = dstGID
+		hasRun = true
+		w.runRows = append(w.runRows, row)
+	}
+	if hasRun {
+		if err := w.flushRun(r, currentGID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (t *clusterShuffleCompactionTask) mergeSortedScalarSegments(
+	ctx context.Context,
+	inputSegments []*datapb.CompactionSegmentBinlogs,
+	sortByFields []int64,
+) error {
+	readers := make([]storage.RecordReader, 0, len(inputSegments))
+	filters := make([]compaction.EntityFilter, 0, len(inputSegments))
+	defer func() {
+		for _, rr := range readers {
+			if rr != nil {
+				_ = rr.Close()
+			}
+		}
+	}()
+
+	options := []storage.RwOption{
+		storage.WithBufferSize(t.readBufferSize),
+		storage.WithDownloader(t.binlogIO.Download),
+		storage.WithStorageConfig(t.compactionParams.StorageConfig),
+	}
+	var expectedTotalRows int64
+	var hasExpectedRows bool
+	for _, segment := range inputSegments {
+		delta, err := compaction.ComposeDeleteFromDeltalogs(ctx, t.primaryKeyField.DataType, segment, options...)
+		if err != nil {
+			return err
+		}
+		expectedRows := expectedShuffleSegmentPhysicalRows(segment)
+		if expectedRows > 0 {
+			expectedTotalRows += expectedRows
+			hasExpectedRows = true
+		}
+		rr, err := t.openShuffleSegmentReader(ctx, segment)
+		if err != nil {
+			if err == sio.EOF {
+				if expectedRows > 0 || segment.GetManifest() != "" || len(segment.GetFieldBinlogs()) > 0 {
+					return merr.WrapErrDataIntegrityMsg(
+						"unexpected EOF opening non-empty shuffle input segment %d (expected %d rows)",
+						segment.GetSegmentID(), expectedRows,
+					)
+				}
+				continue
+			}
+			return err
+		}
+		readers = append(readers, rr)
+		filters = append(filters, compaction.NewEntityFilter(delta, t.plan.GetCollectionTtl(), t.currentTime, segment.GetCommitTimestamp()))
+	}
+	if len(readers) == 0 {
+		return nil
+	}
+
+	hasTTLField := t.ttlFieldID >= common.StartOfUserFieldID
+	var ttlField *schemapb.FieldSchema
+	if hasTTLField {
+		ttlField = typeutil.GetField(t.plan.Schema, t.ttlFieldID)
+	}
+
+	var physicalReadRows int64
+	var predErr error
+	predicate := func(r storage.Record, ri, i int) bool {
+		if predErr != nil {
+			return false
+		}
+		if (physicalReadRows & 1023) == 0 {
+			if err := ctx.Err(); err != nil {
+				predErr = err
+				return false
+			}
+		}
+		physicalReadRows++
+		pkCol, _ := storage.TryRecordColumn(r, t.primaryKeyField.GetFieldID())
+		pk, err := readCompactionScalarValue(pkCol, t.primaryKeyField, i)
+		if err != nil {
+			predErr = err
+			return false
+		}
+		ts, exists := storage.TryRecordColumn(r, common.TimeStampField)
+		tsColumn, ok := ts.(*array.Int64)
+		if !exists || !ok {
+			predErr = merr.WrapErrServiceInternalMsg("timestamp field is not an int64 column in cluster shuffle record")
+			return false
+		}
+		expireTs := int64(-1)
+		if hasTTLField {
+			ttlCol, _ := storage.TryRecordColumn(r, t.ttlFieldID)
+			val, err := readCompactionScalarValue(ttlCol, ttlField, i)
+			if err != nil {
+				predErr = err
+				return false
+			}
+			if timestamp, ok := val.(int64); ok {
+				expireTs = timestamp
+			}
+		}
+		return !filters[ri].Filtered(pk, uint64(tsColumn.Value(i)), expireTs)
+	}
+
+	writer := &scalarShuffleMergeWriter{
+		task:           t,
+		ctx:            ctx,
+		segGroupDeltas: make(map[int64]int64),
+	}
+	if _, err := storage.MergeSort(uint64(shuffleWriterBufferBytes), t.plan.GetSchema(), readers, writer, predicate, sortByFields); err != nil {
+		return err
+	}
+	if predErr != nil {
+		return predErr
+	}
+
+	var deletedCount, expiredCount, deltalogDeletes, missingDeletes int
+	for _, f := range filters {
+		deletedCount += f.GetDeletedCount()
+		expiredCount += f.GetExpiredCount()
+		deltalogDeletes += f.GetDeltalogDeleteCount()
+		missingDeletes += f.GetMissingDeleteCount()
+	}
+	accountedRows := writer.remained + int64(deletedCount) + int64(expiredCount)
+	if physicalReadRows != accountedRows {
+		return merr.WrapErrDataIntegrityMsg(
+			"shuffle merge row accounting mismatch: physical=%d != remained(%d)+deleted(%d)+expired(%d)",
+			physicalReadRows, writer.remained, deletedCount, expiredCount,
+		)
+	}
+	if hasExpectedRows && physicalReadRows != expectedTotalRows {
+		return merr.WrapErrDataIntegrityMsg(
+			"short read on scalar merge shuffle: read %d physical rows, expected %d",
+			physicalReadRows, expectedTotalRows,
+		)
+	}
+	t.totalPhysicalReadRows.Add(physicalReadRows)
+	if err := t.stable.mergeSegmentAccounting(nil, writer.segGroupDeltas, writer.segChangedRows); err != nil {
+		return err
+	}
+	metrics.DataNodeCompactionDeleteCount.WithLabelValues(fmt.Sprint(t.collectionID)).Add(float64(deltalogDeletes))
+	metrics.DataNodeCompactionMissingDeleteCount.WithLabelValues(fmt.Sprint(t.collectionID)).Add(float64(missingDeletes))
+	return nil
 }
 
 func (t *clusterShuffleCompactionTask) mapUnsortedSegments(

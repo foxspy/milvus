@@ -188,14 +188,20 @@ func (a *binlogIOChunkAdapter) ReadAt(ctx context.Context, filePath string, off 
 	return raw[off : off+length], nil
 }
 
-// mapStableSinglePass executes single-pass concurrent object-storage mapping across all writable
-// shuffleGroupBuffers without physical PK sorting (outputs rely on segment-local STL_SORT PK lookup indexes).
+// mapStableSinglePass executes single-pass object-storage mapping across all writable
+// shuffleGroupBuffers. When sharding a scalar clustering key across multiple L1 segments
+// that are already composite-sorted by [clusteringKey, pk], it streams a K-way MergeSort
+// so each output L2 segment preserves contiguous [clusteringKey, pk] row locality.
 func (t *clusterShuffleCompactionTask) mapStableSinglePass(ctx context.Context) ([]*datapb.CompactionSegment, error) {
 	if len(t.groupBuffers) == 0 {
 		return nil, merr.WrapErrDataIntegrityMsg("stable snapshot has no writable mapping group")
 	}
 	t.totalPhysicalReadRows.Store(0)
-	if err := t.mapUnsortedSegments(ctx, t.plan.GetSegmentBinlogs()); err != nil {
+	if sortByFields, ok := t.canMergeSortedScalarShuffle(t.plan.GetSegmentBinlogs()); ok {
+		if err := t.mergeSortedScalarSegments(ctx, t.plan.GetSegmentBinlogs(), sortByFields); err != nil {
+			return nil, err
+		}
+	} else if err := t.mapUnsortedSegments(ctx, t.plan.GetSegmentBinlogs()); err != nil {
 		return nil, err
 	}
 	if len(t.plan.GetSegmentBinlogs()) > 0 && t.plan.GetTotalRows() > 0 && t.totalPhysicalReadRows.Load() != t.plan.GetTotalRows() {

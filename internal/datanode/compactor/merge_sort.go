@@ -15,6 +15,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datanode/taskcost"
 	"github.com/milvus-io/milvus/internal/datanode/util"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -219,8 +220,10 @@ func (t *mixCompactionTask) mergeSortMultipleSegments(ctx context.Context, index
 	}
 
 	res := writer.GetCompactionSegments()
+	isCompositeSorted := importutilv2.UsesCompositeSortOrder(plan.GetSchema())
 	for _, seg := range res {
-		seg.IsSorted = true
+		seg.IsSorted = !isCompositeSorted
+		seg.IsSortedByNamespace = isCompositeSorted
 	}
 	lineage.finish(res)
 

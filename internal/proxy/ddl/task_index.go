@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"strings"
 
 	"github.com/cockroachdb/errors"
@@ -33,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/clusterquery"
+	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
 	"github.com/milvus-io/milvus/internal/util/vecindexmgr"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -536,6 +538,23 @@ func (cit *CreateIndexTask) parseIndexParams(ctx context.Context) error {
 
 	if err := indexparamcheck.ValidateIndexParamsMapSize(indexParamsMap); err != nil {
 		return err
+	}
+
+	// Preserve physical [clusteringKey, pk] storage order inside Cardinal vector
+	// datasets by defaulting HNSW builds on scalar-clustered collections to GRAPH
+	// (skipping internal IVF k-means vector reordering unless explicitly requested).
+	if isVecIndex &&
+		typeutil.IsDenseFloatVectorType(cit.fieldSchema.DataType) &&
+		importutilv2.GetScalarClusteringSortKeyField(cit.collectionSchema) != nil &&
+		strings.EqualFold(indexParamsMap[common.IndexTypeKey], "HNSW") {
+		if _, hasAlgo := indexParamsMap["index_algo"]; !hasAlgo {
+			probe := maps.Clone(indexParamsMap)
+			probe["index_algo"] = "GRAPH"
+			if indexparamcheck.ValidateFieldIndexParams(cit.fieldSchema, probe) == nil &&
+				indexparamcheck.ValidateIndexParamsMapSize(probe) == nil {
+				indexParamsMap["index_algo"] = "GRAPH"
+			}
+		}
 	}
 
 	err = checkTrain(ctx, cit.fieldSchema, indexParamsMap, cit.checkVecIndexWithDataType)
